@@ -17,7 +17,7 @@ import numpy as np
 
 from vlmbaseline.scene import Scene
 from vlmbaseline.spatial import nav
-from vlmbaseline.spatial.names import KO
+from vlmbaseline.spatial.names import ALIAS, KO, RELATED
 from vlmbaseline.spatial.search import rank
 
 
@@ -41,7 +41,7 @@ ACTIONS = {
     "열림": "닫혀 있어야 하면 닫기",
 }
 
-KO_LABEL = {v: k for k, v in KO.items()}
+KO_LABEL = {**{v: k for k, v in KO.items()}, **ALIAS}
 SKIP_LANDMARK = {"book", "paper", "sticky note", "document", "folder", "ceiling light"}
 
 
@@ -81,7 +81,7 @@ class SpatialIndex:
 
     def _match(self, label):
         label = label.strip().lower()
-        label = KO_LABEL.get(label, label)  # a Korean name ('안내판') stands for its label ('sign stand')
+        label = KO_LABEL.get(label, label)  # a Korean name ('안내판') stands for its label ('sign')
         hit = [o for o in self.s.objects if o.label == label]
         if not hit:  # 'plant' also finds 'potted plant', 'cabinet' finds 'filing cabinet'
             hit = [o for o in self.s.objects if label in o.label or o.label in label]
@@ -164,14 +164,25 @@ class SpatialIndex:
     def list_labels(self):
         return {"labels": dict(self.labels.most_common())}
 
+    def _related(self, label, hit, brief=False):
+        """Objects of the labels related to this one (names.RELATED: 'sign' -> 'sign stand'), not in hit."""
+        lab = KO_LABEL.get(label.strip().lower(), label.strip().lower())
+        out = {}
+        for r in RELATED.get(lab, ()):
+            objs = [o for o in self.s.objects if o.label == r and o not in hit]
+            if objs:
+                out[r] = {"count": len(objs), "objects": [self._brief(o) if brief else o.symbol for o in objs]}
+        return {"related": out, "note": "related = other labels worth naming besides; not part of the count"} \
+            if out else {}
+
     def count(self, label):
         hit = self._match(label)
         return {"label": label, "count": len(hit), "matched_labels": sorted({o.label for o in hit}),
-                "objects": [o.symbol for o in hit]}
+                "objects": [o.symbol for o in hit], **self._related(label, hit)}
 
     def find(self, label):
         hit = self._match(label)
-        return {"label": label, "objects": [self._brief(o) for o in hit]}
+        return {"label": label, "objects": [self._brief(o) for o in hit], **self._related(label, hit, brief=True)}
 
     def object_info(self, symbol):
         o = self._o(symbol)
@@ -383,6 +394,13 @@ class SpatialIndex:
         return {"goal": g, "walking_m": round(walk, 1), "steps": st[:8], **extra,
                 "note": "steps are turns relative to the user's heading; 'passing' objects are on that side"}
 
+    def search_mission(self, labels, area=None):
+        """Building search from the user's pose: the objects of the labels (in the area) in visiting order; the
+        demo server then runs it (spatial/mission.py)."""
+        from vlmbaseline.spatial.mission import plan
+        self._need_pose()
+        return plan(self, labels, area)
+
     def areas(self, query=None, k=20):
         """Areas of the floor (name, kind, one sentence); with a query, the best matching areas first."""
         out = []
@@ -488,6 +506,12 @@ POSE_TOOLS = [
        label={"type": "string", "description": "English label of the goal (nearest by walking)", "optional": True},
        goal={"type": "string", "description": "goal object symbol", "optional": True},
        area={"type": "string", "description": "goal area: id or name / description in Korean", "optional": True}),
+    _t("search_mission", "Start a building search mission: visit every object of the given labels (in one area if "
+       "given) in the shortest order, guiding the user to each and recording found / not found. Use for '소화기 다 "
+       "찾아줘', '이 층 소화기랑 쓰레기통 수색해', '사무실 구역 서류 캐비닛 전부 확인하자'. Not for one object "
+       "('가장 가까운 X까지' = guide_me).",
+       labels=dict(S, description="English labels, comma-separated, e.g. 'fire extinguisher, trash can'"),
+       area={"type": "string", "description": "only this area: id or name in Korean (optional)", "optional": True}),
     _t("where_am_i", "The area the user is in now (name, kind, description, neighbouring areas) and the closest "
        "objects with their direction. Use for '여기가 어디야?', '지금 어디쯤이야?'."),
     _t("around_me", "Objects around the user now, with direction relative to where they face (앞, 왼쪽, 오른쪽 뒤, "

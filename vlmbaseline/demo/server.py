@@ -23,6 +23,7 @@ from vlmbaseline.demo.eventlog import EventLog, compact_trace, wav_seconds
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.follow import Follower
+from vlmbaseline.spatial.mission import SearchMission
 from vlmbaseline.spatial.tools import SpatialIndex
 
 HERE = Path(__file__).parent
@@ -68,7 +69,7 @@ class Demo:
         if self.listener is not None and STT_HINT:
             from vlmbaseline.demo.stt import scene_hint
             self.stt_hint = {n: scene_hint(i) for n, i in self.idx.items()}
-        self.follow = {}  # scene -> Follower of the last guidance from the user's pose
+        self.follow = {}  # scene -> Follower of the last guidance from the user's pose, or a running SearchMission
         self.lock = threading.Lock()  # one GPU, one question at a time
         self.flock = threading.Lock()  # followers (pose updates must not wait for a question)
         self.live = {}  # scene -> latest pose from the mapping pipeline (live/bridge.py) and announcements
@@ -140,6 +141,18 @@ class Demo:
     def ask(self, name, q, pose, history=None):
         idx = self.idx[name]
         t = time.perf_counter()
+        m = self.follow.get(name)
+        if isinstance(m, SearchMission) and not m.arrived:
+            with self.flock:  # 찾음 / 없음 / 다음 / 그만 / 몇 개 남았어: answered by the mission, no model
+                st = m.control(q, pose)
+            if st is not None:
+                self._mission_said(name, st, pose)
+                self.ev("mission_control", scene=name, q=q, answer=st["answer"], pose=pose, mission=st["mission"])
+                return {"answer": st["answer"], "trace": [], "route": None, "cited": [], "warning": None,
+                        "goal_area": None, "sec": round(time.perf_counter() - t, 1),
+                        "follow": {"goal": st.get("goal"), "route": st.get("route"),
+                                   "remaining_m": st.get("remaining_m"), "mission": st["mission"],
+                                   "say": st.get("say", [])}}
         with self.lock:
             if name in self.agent:
                 ans, trace = self.agent[name].ask(q, pose=pose, history=history)
@@ -171,9 +184,11 @@ class Demo:
             return None
         for tr in reversed(trace):
             r = tr.get("result")
-            if tr["tool"] != "guide_me" or not isinstance(r, dict) or "error" in r:
+            if tr["tool"] not in ("guide_me", "search_mission") or not isinstance(r, dict) or "error" in r:
                 continue
-            if isinstance(r.get("goal"), dict) and r["goal"].get("symbol"):
+            if tr["tool"] == "search_mission":
+                f = SearchMission(self.idx[name], tr["args"].get("labels", ""), tr["args"].get("area"))
+            elif isinstance(r.get("goal"), dict) and r["goal"].get("symbol"):
                 f = Follower(self.idx[name], goal=r["goal"]["symbol"])
             elif isinstance(r.get("goal_area"), dict):
                 f = Follower(self.idx[name], area=r["goal_area"]["area"])
@@ -185,9 +200,21 @@ class Demo:
             lv = self.live.get(name)
             if lv is not None:
                 lv["state"] = None  # the page shows the new guidance from the answer, not the last one's state
-            self.ev("follow_start", scene=name, goal=f.name, remaining_m=st["remaining_m"], pose=pose)
-            return {"goal": f.name, "route": st["route"], "remaining_m": st["remaining_m"]}
+            self.ev("follow_start", scene=name, goal=f.name, remaining_m=st["remaining_m"], pose=pose,
+                    mission=st.get("mission"))
+            if "mission" in st:  # the plan sentence and the first leg are said by the mission, not by the answer
+                self._mission_said(name, st, pose)
+            return {"goal": f.name, "route": st["route"], "remaining_m": st["remaining_m"], "mission": st.get("mission"),
+                    **({"say": st["say"]} if "mission" in st else {})}
         return None
+
+    def _mission_said(self, name, st, pose):
+        """Queue the mission's sentences like guidance announcements (the page speaks the live queue)."""
+        lv = self.live.setdefault(name, {"seq": 0, "say": []})
+        self._say(lv, st.get("say", []), "mission", name)
+        if st.get("mission", {}).get("state") in ("done", "cancelled"):
+            self.ev("mission_end", scene=name, mission=st["mission"], pose=pose)
+        lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route", "mission")}
 
     def stop_follow(self, name):
         if self.follow.pop(name, None) is not None:
@@ -250,7 +277,9 @@ class Demo:
             self._say(lv, st.get("say", []), "follow", name)
             if st.get("arrived"):
                 self.ev("arrived", scene=name, goal=f.name, pose=lv["pose"])
-            lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route")}
+            if st.get("mission", {}).get("state") in ("done", "cancelled"):
+                self.ev("mission_end", scene=name, mission=st["mission"], pose=lv["pose"])
+            lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route", "mission")}
         return {"ok": True, "follow": st}
 
     def live_get(self, name, after=0):

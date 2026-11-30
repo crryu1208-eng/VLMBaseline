@@ -64,6 +64,33 @@ def test_unknown_tool_is_retried(idx):
 def test_korean_name_finds_its_label(idx):
     from vlmbaseline.spatial.names import KO
     lab = next(l for l in idx.labels if l in KO)
-    assert idx.count(KO[lab])["count"] == idx.labels[lab]  # '안내판' = 'sign stand', not 'sign'
-    if "sign stand" in idx.labels:
-        assert idx.count("안내판")["matched_labels"] == ["sign stand"]
+    assert idx.count(KO[lab])["count"] == idx.labels[lab]
+    if "sign" in idx.labels:  # '안내판' = 'sign'; 'sign stand' is named beside it, not counted
+        r = idx.count("안내판")
+        assert r["matched_labels"] == ["sign"] and r["count"] == idx.labels["sign"]
+        assert ("related" in r) == ("sign stand" in idx.labels)
+
+
+def test_related_said_by_code():
+    from vlmbaseline.spatial.agent import Agent
+    tr = [{"tool": "count", "args": {"label": "안내판"},
+           "result": {"count": 2, "related": {"sign stand": {"count": 3, "objects": ["O1", "O2", "O3"]}}}}]
+    assert Agent._with_related("안내판은 2개 있습니다.", tr) == "안내판은 2개 있습니다. 참고로 스탠드 안내판도 3개 있습니다."
+    said = "안내판은 2개, 스탠드 안내판은 3개 있습니다."
+    assert Agent._with_related(said, tr) == said  # already said: nothing added
+    assert Agent._with_related("의자는 18개 있습니다.", [{"tool": "count", "args": {}, "result": {"count": 18}}]) \
+        == "의자는 18개 있습니다."
+
+
+def test_mission_labels_from_the_question(idx):
+    from vlmbaseline.spatial.agent import Agent
+    ag = Agent.__new__(Agent)
+    ag.idx = idx
+    labs = [l for l in ("bookshelf", "whiteboard", "fire extinguisher") if l in idx.labels]
+    if not labs:
+        pytest.skip("labels")
+    from vlmbaseline.spatial.names import KO
+    a = ag._mission_args(f"{KO[labs[0]]} 다 찾아줘", {"labels": "cabinet"}, {})
+    assert a["labels"] == labs[0]
+    a = ag._mission_args("의자 다 찾아줘", {"labels": "chair"}, {7: "사무실"})
+    assert a["area"] == "사무실"

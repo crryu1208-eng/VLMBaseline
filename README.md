@@ -81,7 +81,8 @@ In code: `Agent(proc, model, SpatialIndex(scene)).ask("여기서 가장 가까�
 without `pose`, guidance needs a start object named in the question.
 
 Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [docs/bench_2026-11-24_lab_merge.md](docs/bench_2026-11-24_lab_merge.md),
-[docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings).
+[docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings);
+missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search).
 
 ## Licenses
 

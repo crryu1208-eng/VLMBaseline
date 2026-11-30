@@ -36,7 +36,15 @@ POSE_RULE = """
   주변·앞·왼쪽·오른쪽·뒤에 무엇이 있는지는 around_me를 호출하세요(특정 방향이면 side 인자를 쓰고, 결과에 있는 물체만 답하세요).
 - guide_me의 steps를 순서대로 '(회전) 후 약 N m, 왼쪽/오른쪽에 (물체)를 지나' 식으로 안내하고, 마지막에 목적지가 어느 쪽인지 말하세요.
   방향(앞, 왼쪽, 오른쪽, 뒤, N시 방향)은 도구 결과 그대로 쓰고 바꾸지 마세요.
-- 도구 결과에 warning이 있으면 그 내용을 답 첫머리에 알려 주세요."""
+- 도구 결과에 warning이 있으면 그 내용을 답 첫머리에 알려 주세요.
+- 여러 물체를 '다 찾아', '수색해', '전부 확인해'처럼 차례로 찾아가는 임무는 search_mission을 한 번 호출하세요
+  (labels는 영어 라벨을 쉼표로, 구역을 말했으면 area). 답은 몇 곳을 수색하는지와 걷는 거리만 짧게 말하세요.
+  차례 안내와 확인은 서버가 합니다."""
+
+def label_ko(l):
+    """A label as the prompt lists it: 'sign(안내판)'."""
+    return f"{l}({KO[l]})" if l in KO else l
+
 
 AREA_TOOLS = {"areas", "area_info", "where_am_i"}
 # words that point back to something said earlier in the conversation
@@ -74,7 +82,7 @@ def parse_calls(text):
 class Agent:
     def __init__(self, proc, model, index: SpatialIndex, max_steps=5):
         self.proc, self.model, self.idx, self.max_steps = proc, model, index, max_steps
-        self.base = SYSTEM.format(labels=", ".join(f"{l}({KO[l]})" if l in KO else l for l in sorted(index.labels)))
+        self.base = SYSTEM.format(labels=", ".join(label_ko(l) for l in sorted(index.labels)))
         tok = proc.tokenizer
         ends = [t for t in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>") if t in tok.get_vocab()]
         self.eos = [tok.convert_tokens_to_ids(t) for t in ends] or None
@@ -151,7 +159,7 @@ class Agent:
                               f"'{miss}'은(는) 물체가 아니라 구역 이름입니다. area 인자에 '{miss}'를 그대로 넣어 다시 안내하세요."}]}]
                     continue
                 tools_ran = {t["tool"] for t in trace}
-                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route"} \
+                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission"} \
                         and tools_ran & {"nearest", "find", "search", "object_info", "distance", "areas", "area_info",
                                          "where_am_i", "around_me"}:
                     way_fix = True  # looked things up but gave no walking route
@@ -179,7 +187,7 @@ class Agent:
                              {"role": "user", "content": [{"type": "text", "text":
                               f"목적지 기호({goal})를 넣어서 같은 안내를 다시 답하세요."}]}]
                     continue
-                return text, trace
+                return self._with_related(text, trace), trace
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             for name, args in calls:
                 st = str(args.get("start", "")).strip().upper()
@@ -187,10 +195,40 @@ class Agent:
                     res = {"error": f"출발 물체 {st or '(없음)'}는 사용자가 말하지 않았습니다. 사용자의 현재 위치를 모르면 "
                                     "어디(어느 물체 앞)에 있는지 물어보세요."}
                 else:
+                    if name == "search_mission":
+                        args = self._mission_args(question, args, asked_areas)
                     res = self.idx.call(name, args)
                 trace.append({"tool": name, "args": args, "result": res})
                 msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(for_model(res), ensure_ascii=False)}]})
         return self._gen(msgs + [{"role": "user", "content": [{"type": "text", "text": "도구 결과로 답만 하세요."}]}]), trace
+
+    def _mission_args(self, question, args, asked_areas):
+        """search_mission as the question says it: the labels whose Korean names are in the question ('책장' is
+        bookshelf, not cabinet), and the area named in it when the model left it out."""
+        q = question
+        for n in asked_areas.values():
+            q = q.replace(n, " ")  # '식물과 상자가 있는 사무 공간' is an area, not the label 'box'
+        hits = {l: n for l, n in KO.items() if n in q}
+        said = [l for l, n in hits.items() if not any(n != m and n in m for m in hits.values())]
+        if said and all(l in self.idx.labels for l in said):  # a name of no label here: leave it to the model
+            args = dict(args, labels=", ".join(said))
+        if not args.get("area") and len(asked_areas) == 1:
+            args = dict(args, area=next(iter(asked_areas.values())))
+        return args
+
+    @staticmethod
+    def _with_related(text, trace):
+        """'참고로 스탠드 안내판도 3개 있습니다.' after an answer from count / find whose result names related
+        labels (tools._related), when the answer did not say it; written by code, not by the model."""
+        add = []
+        for t in trace:
+            r = t["result"]
+            if t["tool"] in ("count", "find") and isinstance(r, dict) and r.get("related"):
+                for lab, v in r["related"].items():
+                    name = KO.get(lab, lab)
+                    if name not in text and name not in " ".join(add):
+                        add.append(f"참고로 {name}도 {v['count']}개 있습니다.")
+        return text.rstrip() + (" " + " ".join(add) if add else "")
 
     @staticmethod
     def _goal(trace):

@@ -11,5 +11,11 @@ KO = {"air conditioner": "에어컨", "air purifier": "공기청정기", "armcha
       "keyboard": "키보드", "lamp": "스탠드 조명", "locker": "사물함", "microwave": "전자레인지", "monitor": "모니터",
       "name plate": "명패", "notice": "게시물", "office chair": "사무용 의자", "paper": "종이", "partition": "파티션",
       "plant": "식물", "potted plant": "화분", "printer": "프린터", "refrigerator": "냉장고", "screen": "화면",
-      "shelf": "선반", "sign": "표지판", "sign stand": "안내판", "small refrigerator": "소형 냉장고",
+      "shelf": "선반", "sign": "안내판", "sign stand": "스탠드 안내판", "small refrigerator": "소형 냉장고",
       "sticky note": "메모지", "table": "테이블", "trash can": "쓰레기통", "whiteboard": "화이트보드", "window": "창문"}
+
+# other Korean words for a label (KO gives the one name said in sentences)
+ALIAS = {"표지판": "sign"}
+
+# labels also worth naming when a label is asked: 'sign stand' (a sign on a stand) beside 'sign'
+RELATED = {"sign": ("sign stand",)}

@@ -268,6 +268,8 @@ async function ask() {
     hist.push({q, a: d.answer});
     cited = new Set(d.cited); route = d.route; goalArea = d.goal_area ?? null;
     if (d.follow) setWalk(d.follow);  // another question while walking keeps the guidance
+    // a mission's own sentences (plan, next target, report); with a live pose they come by the live queue instead
+    if (d.follow && d.follow.say && liveSeq === null) for (const t of d.follow.say) { if (t !== d.answer) bubble("sys", esc(t)); speak(t); }
     out.innerHTML = esc(d.answer).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/O\d+/g, m => cited.has(m) ? `<span class="sym" data-s="${m}">${m}</span>` : m);
     $("trace").textContent = d.trace.map(t => `▶ ${t.tool}(${JSON.stringify(t.args)})\n${JSON.stringify(t.result, null, 1)}`).join("\n\n");
     $("time").textContent = `${d.sec}초` + (d.warning ? ` · 주의: ${d.warning}` : "");
@@ -280,7 +282,8 @@ let walking = null, timer = null;
 function setWalk(f) {
   stopPlay(); walking = f || null;
   $("walk").classList.toggle("on", !!walking);
-  if (walking) { if (walking.route) route = walking.route; $("walkinfo").textContent = `${walking.goal}까지 ${walking.remaining_m} m`; }
+  if (walking) { if (walking.route) route = walking.route; $("walkinfo").textContent = missionText(walking.mission) + `${walking.goal}까지 ${walking.remaining_m ?? "-"} m`; }
+  if (walking && walking.mission && ["done", "cancelled"].includes(walking.mission.state)) { walking = null; $("walk").classList.remove("on"); }
 }
 // speech: the server makes it (/api/tts, works without network); the browser's voice when the server has none.
 // Sentences play in order; the wav is requested as soon as the sentence comes, so the next one is ready in time.
@@ -315,10 +318,14 @@ async function followStep() {
   if (r.error) { bubble("sys", esc(r.error)); stopPlay(); return null; }
   for (const t of r.say) { bubble("sys", esc(t)); speak(t); }
   if (r.rerouted) route = r.route;
-  $("walkinfo").textContent = r.arrived ? "도착" : `남은 거리 ${r.remaining_m} m` + (r.next ? ` · ${r.next.in_m} m 뒤 ${r.next.turn}` : "");
+  $("walkinfo").textContent = missionText(r.mission) + (r.arrived ? (r.mission ? "수색 끝" : "도착")
+    : r.mission && r.mission.state === "confirm" ? "확인 기다림 ('찾음' / '없음' / '다음')"
+    : `남은 거리 ${r.remaining_m} m` + (r.next ? ` · ${r.next.in_m} m 뒤 ${r.next.turn}` : ""));
+  if (r.mission && r.mission.state === "confirm") stopPlay();
   if (r.arrived) stopPlay();
   return r;
 }
+function missionText(m) { return m ? `수색 ${Math.min(m.i + 1, m.n)}/${m.n} · ` : ""; }
 function stopPlay() { if (timer) clearInterval(timer); timer = null; }
 $("stopwalk").onclick = stopPlay;
 $("play").onclick = () => {
