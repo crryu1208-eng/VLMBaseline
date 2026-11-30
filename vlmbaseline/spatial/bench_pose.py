@@ -21,7 +21,7 @@ from vlmbaseline.bench.run import load
 from vlmbaseline.scene import attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.agent import Agent
-from vlmbaseline.spatial.bench_qa import KO
+from vlmbaseline.spatial.bench_qa import KO, readings
 from vlmbaseline.spatial.tools import SpatialIndex
 
 TURN = {"직진": r"직진|앞으로|똑바로|쭉", "왼쪽": r"왼쪽", "오른쪽": r"오른쪽", "뒤로": r"뒤로|돌아서|반대"}
@@ -71,7 +71,10 @@ def main():
                 q = f"여기서 가장 가까운 {KO[lab]}까지 어떻게 가?"
                 ans, tr = agent.ask(q, pose=pose)
                 key = first_turn_key(gt["steps"][0]["turn"])
-                ok = (gt["goal"]["symbol"] in ans and answer_first_turn(ans) == key
+                # any reading of the Korean name: its nearest goal and first turn
+                alts = [g for g in (idx.guide_me(label=m) for m in readings(idx, lab)) if g.get("steps")]
+                ok = (any(g["goal"]["symbol"] in ans and answer_first_turn(ans) == first_turn_key(g["steps"][0]["turn"])
+                          for g in alts)
                       and any(t["tool"] == "guide_me" for t in tr))
                 rows.append(dict(scene=name, kf=kf.node, kind="guide", q=q, gt=gt["goal"]["symbol"], gt_turn=key,
                                  answer=ans, ok=ok, tools=[t["tool"] for t in tr]))

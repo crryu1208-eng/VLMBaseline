@@ -27,7 +27,7 @@ from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.agent import Agent
 from vlmbaseline.spatial.bench_areas import went_to
-from vlmbaseline.spatial.bench_qa import KO
+from vlmbaseline.spatial.bench_qa import KO, counts
 from vlmbaseline.spatial.search import TextEncoder
 from vlmbaseline.spatial.tools import SpatialIndex
 
@@ -118,9 +118,9 @@ def main():
                    pose=rng.choice(poses))
         for _ in range(a.n):
             lab, lab2 = rng.sample(labels, 2)
-            n2 = idx.count(lab2)["count"]
+            ns = "|".join(map(str, sorted({idx.count(lab2)["count"], *counts(idx, lab2)})))
             dialog("switch", f"{KO[lab]} 어디 있어?", f"{KO[lab2]}는 몇 개 있어?",
-                   lambda a1, t1, a2, t2, n2=n2: re.search(rf"(?<!\d){n2}\s*(개|대|곳)", a2))
+                   lambda a1, t1, a2, t2, ns=ns: re.search(rf"(?<!\d)({ns})\s*(개|대|곳)", a2))
         for _ in range(a.n):
             lab, lab2 = rng.sample(labels, 2)
             dialog("no_start", f"{KO[lab]} 어디 있어?", f"{KO[lab2]}까지 가는 길 알려줘.",
