@@ -59,3 +59,11 @@ def test_unknown_tool_is_retried(idx):
     ag = Scripted(idx, [call("labels", label=lab), "1", call("count", label=lab), "답"])
     _, tr = ag.ask(f"{lab}는 몇 개야?")
     assert [t["tool"] for t in tr] == ["labels", "count"]
+
+
+def test_korean_name_finds_its_label(idx):
+    from vlmbaseline.spatial.names import KO
+    lab = next(l for l in idx.labels if l in KO)
+    assert idx.count(KO[lab])["count"] == idx.labels[lab]  # '안내판' = 'sign stand', not 'sign'
+    if "sign stand" in idx.labels:
+        assert idx.count("안내판")["matched_labels"] == ["sign stand"]

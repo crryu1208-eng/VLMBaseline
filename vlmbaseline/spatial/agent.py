@@ -10,11 +10,12 @@ import re
 
 import torch
 
+from vlmbaseline.spatial.names import KO
 from vlmbaseline.spatial.tools import POSE_TOOLS, TOOLS, SpatialIndex
 
 SYSTEM = """당신은 실내 공간 안내 도우미입니다. 이 공간의 3D 씬그래프를 도구로 조회할 수 있습니다.
 - 물체의 개수, 위치, 거리, 경로, 크기 같은 공간 정보는 추측하지 말고 반드시 도구로 확인하세요.
-- 도구의 label 인자는 아래 영어 라벨 중에서 고르세요: {labels}
+- 도구의 label 인자는 아래 영어 라벨 중에서 고르세요(괄호 안은 그 라벨의 한국어 이름): {labels}
 - 물체 기호는 O와 숫자로 된 형식이며, 도구 결과에 나온 기호만 쓰세요. 답에 해당 물체의 기호를 함께 쓰세요.
 - 길 안내 질문은 guide_to(목표가 라벨일 때) 또는 route(목표가 기호일 때)를 호출해, 걷는 거리와 지나가는 랜드마크 순서로 안내하세요.
 - 물체를 기호 없이 말로 설명하면(예: '창가의 큰 화분', '앉을 곳') search로 후보를 찾고, 설명이 맞는 물체를 고르세요. 후보가 맞지 않으면 관련된 영어 라벨로 find를 한 번 더 해 보세요(예: 차가운 음료 -> refrigerator, small refrigerator).
@@ -73,7 +74,7 @@ def parse_calls(text):
 class Agent:
     def __init__(self, proc, model, index: SpatialIndex, max_steps=5):
         self.proc, self.model, self.idx, self.max_steps = proc, model, index, max_steps
-        self.base = SYSTEM.format(labels=", ".join(sorted(index.labels)))
+        self.base = SYSTEM.format(labels=", ".join(f"{l}({KO[l]})" if l in KO else l for l in sorted(index.labels)))
         tok = proc.tokenizer
         ends = [t for t in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>") if t in tok.get_vocab()]
         self.eos = [tok.convert_tokens_to_ids(t) for t in ends] or None

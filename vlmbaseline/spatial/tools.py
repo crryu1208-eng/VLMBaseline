@@ -17,6 +17,7 @@ import numpy as np
 
 from vlmbaseline.scene import Scene
 from vlmbaseline.spatial import nav
+from vlmbaseline.spatial.names import KO
 from vlmbaseline.spatial.search import rank
 
 
@@ -40,6 +41,7 @@ ACTIONS = {
     "열림": "닫혀 있어야 하면 닫기",
 }
 
+KO_LABEL = {v: k for k, v in KO.items()}
 SKIP_LANDMARK = {"book", "paper", "sticky note", "document", "folder", "ceiling light"}
 
 
@@ -79,6 +81,7 @@ class SpatialIndex:
 
     def _match(self, label):
         label = label.strip().lower()
+        label = KO_LABEL.get(label, label)  # a Korean name ('안내판') stands for its label ('sign stand')
         hit = [o for o in self.s.objects if o.label == label]
         if not hit:  # 'plant' also finds 'potted plant', 'cabinet' finds 'filing cabinet'
             hit = [o for o in self.s.objects if label in o.label or o.label in label]

@@ -1,4 +1,5 @@
-"""Korean names of the export labels, for sentences built in code (announcements while walking).
+"""Korean names of the export labels, for sentences built in code (announcements while walking)
+and for the labels in the agent prompt; a tool also takes the Korean name for its label.
 (bench_qa.KO is the benchmark's own list and stays as it is: its order picks the questions.)"""
 
 KO = {"air conditioner": "에어컨", "air purifier": "공기청정기", "armchair": "안락의자", "bench": "벤치",
