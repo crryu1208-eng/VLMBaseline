@@ -80,7 +80,8 @@ odometry after odometry was lost, until the map matches again.
 In code: `Agent(proc, model, SpatialIndex(scene)).ask("여기서 가장 가까운 화분까지 어떻게 가?", pose=(x, y, yaw))`;
 without `pose`, guidance needs a start object named in the question.
 
-Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md).
+Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [docs/bench_2026-11-24_lab_merge.md](docs/bench_2026-11-24_lab_merge.md),
+[docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings).
 
 ## Licenses
 
