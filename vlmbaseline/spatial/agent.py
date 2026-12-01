@@ -10,6 +10,7 @@ import re
 
 import torch
 
+from vlmbaseline.spatial.follow import josa
 from vlmbaseline.spatial.names import KO
 from vlmbaseline.spatial.tools import POSE_TOOLS, TOOLS, SpatialIndex
 
@@ -41,7 +42,9 @@ POSE_RULE = """
   (labels는 영어 라벨을 쉼표로, 구역을 말했으면 area). 답은 몇 곳을 수색하는지와 걷는 거리만 짧게 말하세요.
   차례 안내와 확인은 서버가 합니다.
 - '대피', '후송', '탈출', '빠져나가야'처럼 위급한 이동은 evacuate를 한 번 호출하세요(목적지를 말했을 때만 goal).
-  답은 어디로(goal) 몇 m인지만 짧게 말하세요. 막힌 길 우회는 서버가 합니다."""
+  답은 어디로(goal) 몇 m인지만 짧게 말하세요. 막힌 길 우회는 서버가 합니다.
+- 구역을 '정찰해', '둘러보고 보고해'는 recon_mission을 한 번 호출하세요(구역을 말했으면 areas, 이 층 전체면 비움).
+  구역마다 안내와 보고서는 서버가 합니다."""
 
 def label_ko(l):
     """A label as the prompt lists it: 'sign(안내판)'."""
@@ -161,7 +164,7 @@ class Agent:
                               f"'{miss}'은(는) 물체가 아니라 구역 이름입니다. area 인자에 '{miss}'를 그대로 넣어 다시 안내하세요."}]}]
                     continue
                 tools_ran = {t["tool"] for t in trace}
-                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission", "evacuate"} \
+                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission", "evacuate", "recon_mission"} \
                         and tools_ran & {"nearest", "find", "search", "object_info", "distance", "areas", "area_info",
                                          "where_am_i", "around_me"}:
                     way_fix = True  # looked things up but gave no walking route
@@ -193,7 +196,7 @@ class Agent:
                     o = self.idx.obj.get(goal)
                     nm = ((o.vlm or {}).get("이름") if o else None) or (KO.get(o.label, o.label) if o else "목적지")
                     text = f"목적지는 {nm}({goal})입니다. " + text
-                return self._with_related(text, trace), trace
+                return self._mission_answer(self._with_related(text, trace), trace), trace
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             for name, args in calls:
                 st = str(args.get("start", "")).strip().upper()
@@ -205,6 +208,8 @@ class Agent:
                         args = self._mission_args(question, args, asked_areas)
                     elif name == "evacuate":
                         args = self._evac_args(question, args, asked_areas)
+                    elif name == "recon_mission":
+                        args = self._recon_args(question, args, asked_areas)
                     res = self.idx.call(name, args)
                 trace.append({"tool": name, "args": args, "result": res})
                 msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(for_model(res), ensure_ascii=False)}]})
@@ -239,6 +244,36 @@ class Agent:
             return {"goal": ", ".join(said)}
         g = str(args.get("goal") or "").strip()
         return {"goal": g} if g and g in question else {}
+
+    @staticmethod
+    def _recon_args(question, args, asked_areas):
+        """recon_mission as the question says it: the areas named in it, else the model's areas only when their
+        words are in the question, else the whole floor."""
+        if asked_areas:
+            return {"areas": ", ".join(asked_areas.values())}
+        a = [x.strip() for x in str(args.get("areas") or "").split(",") if x.strip()]
+        a = [x for x in a if x in question]
+        return {"areas": ", ".join(a)} if a else {}
+
+    @staticmethod
+    def _mission_answer(text, trace):
+        """The answer to a mission command, written by code from the tool result (the model said '찾았습니다' for
+        a search that has not started); other answers as the model wrote them."""
+        for t in reversed(trace):
+            r = t["result"]
+            if not isinstance(r, dict) or "error" in r:
+                continue
+            if t["tool"] == "search_mission":
+                kinds = "·".join(dict.fromkeys(KO.get(x["label"], x["label"]) for x in r["targets"]))
+                where = f"{r['area']}에서 " if r.get("area") else ""
+                return f"{where}{kinds} {r['count']}곳을 수색합니다. 걷는 거리는 약 {r['walking_m']:g} m입니다." + \
+                    (f" ({r['warning']})" if r.get("warning") else "")
+            if t["tool"] == "evacuate":
+                return f"{josa(r['goal'], ('으로', '로'))} 대피합니다. 걷는 거리는 약 {r['walking_m']:g} m입니다."
+            if t["tool"] == "recon_mission":
+                return f"{r['count']}개 구역을 정찰합니다: {', '.join(r['areas'][:6])}" + \
+                    (" 등" if len(r["areas"]) > 6 else "") + f". 걷는 거리는 약 {r['walking_m']:g} m입니다."
+        return text
 
     @staticmethod
     def _with_related(text, trace):

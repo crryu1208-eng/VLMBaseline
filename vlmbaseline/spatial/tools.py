@@ -42,6 +42,20 @@ ACTIONS = {
 }
 
 KO_LABEL = {**{v: k for k, v in KO.items()}, **ALIAS}
+
+
+def action_of(o):
+    """The action an object's visible state calls for, or None (states as seen when the scene was recorded)."""
+    v = o.vlm or {}
+    st = v.get("상태")
+    if not st:
+        return None
+    act = ACTIONS.get(st) or ("상태 점검" if "이상" in st else None)
+    if o.label in ("door", "glass door") and st == "열림":
+        act = None  # open doors are normal
+    if v.get("점검_필요"):
+        act = (act + "; " if act else "") + (v.get("점검_이유") or "점검")
+    return act
 SKIP_LANDMARK = {"book", "paper", "sticky note", "document", "folder", "ceiling light"}
 
 
@@ -218,11 +232,7 @@ class SpatialIndex:
                 unknown += 1
                 continue
             states[f"{o.label}: {st}"] += 1
-            act = ACTIONS.get(st) or ("상태 점검" if "이상" in st else None)
-            if o.label in ("door", "glass door") and st == "열림":
-                act = None  # open doors are normal
-            if v.get("점검_필요"):
-                act = (act + "; " if act else "") + (v.get("점검_이유") or "점검")
+            act = action_of(o)
             if act:
                 todo.append({"symbol": o.symbol, "label": o.label, "name": v.get("이름"), "state": st, "action": act})
         return {"actionable": todo, "state_counts": dict(states.most_common()), "not_described": unknown,
@@ -408,6 +418,13 @@ class SpatialIndex:
         self._need_pose()
         return evac_plan(self, goal)
 
+    def recon_mission(self, areas=None):
+        """Area reconnaissance from the user's pose: the areas in visiting order; the demo server then guides, says
+        what the map has in each area and records the user's notes (spatial/mission.py ReconMission)."""
+        from vlmbaseline.spatial.mission import recon_plan
+        self._need_pose()
+        return recon_plan(self, areas)
+
     def areas(self, query=None, k=20):
         """Areas of the floor (name, kind, one sentence); with a query, the best matching areas first."""
         out = []
@@ -526,6 +543,12 @@ POSE_TOOLS = [
        "evacuation (= guide_me).",
        goal={"type": "string", "description": "only when the user named where to go: English label, object symbol "
              "or area name in Korean; leave out for the nearest exit", "optional": True}),
+    _t("recon_mission", "Start an area reconnaissance mission: visit the given areas (or every area of the floor) in "
+       "the shortest order; at each the server says the exits, safety equipment and objects needing action from the "
+       "map, records what the user reports, and writes the report. Use for '원형 복도 정찰하고 보고해', '이 층 "
+       "정찰해', '사무실이랑 엘리베이터 앞 둘러보고 보고해'. Not for one question about an area (= area_info).",
+       areas={"type": "string", "description": "area names in Korean, comma-separated; leave out for the whole "
+              "floor", "optional": True}),
     _t("where_am_i", "The area the user is in now (name, kind, description, neighbouring areas) and the closest "
        "objects with their direction. Use for '여기가 어디야?', '지금 어디쯤이야?'."),
     _t("around_me", "Objects around the user now, with direction relative to where they face (앞, 왼쪽, 오른쪽 뒤, "

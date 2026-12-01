@@ -267,7 +267,7 @@ async function ask() {
     if (d.error) throw new Error(d.error);
     hist.push({q, a: d.answer});
     cited = new Set(d.cited); route = d.route; goalArea = d.goal_area ?? null;
-    if (d.follow) setWalk(d.follow);  // another question while walking keeps the guidance
+    if (d.follow) { setWalk(d.follow); showReport(d.follow.mission); }  // another question while walking keeps the guidance
     // a mission's own sentences (plan, next target, report); with a live pose they come by the live queue instead
     if (d.follow && d.follow.say && liveSeq === null) for (const t of d.follow.say) { if (t !== d.answer) bubble("sys", esc(t)); speak(t); }
     out.innerHTML = esc(d.answer).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/O\d+/g, m => cited.has(m) ? `<span class="sym" data-s="${m}">${m}</span>` : m);
@@ -318,17 +318,25 @@ async function followStep() {
   if (r.error) { bubble("sys", esc(r.error)); stopPlay(); return null; }
   for (const t of r.say) { bubble("sys", esc(t)); speak(t); }
   if (r.rerouted) route = r.route;
-  $("walkinfo").textContent = missionText(r.mission) + (r.arrived ? (r.mission ? (r.mission.kind === "evacuate" ? "대피 끝" : "수색 끝") : "도착")
-    : r.mission && r.mission.state === "confirm" ? "확인 기다림 ('찾음' / '없음' / '다음')"
+  showReport(r.mission);
+  $("walkinfo").textContent = missionText(r.mission) + (r.arrived ? (r.mission ? ({evacuate: "대피 끝", recon: "정찰 끝"}[r.mission.kind] || "수색 끝") : "도착")
+    : r.mission && r.mission.state === "confirm" ? (r.mission.kind === "recon" ? "보고 기다림 ('이상 없음' / '특이사항 …' / '다음')" : "확인 기다림 ('찾음' / '없음' / '다음')")
     : `남은 거리 ${r.remaining_m} m` + (r.next ? ` · ${r.next.in_m} m 뒤 ${r.next.turn}` : ""));
   if (r.mission && r.mission.state === "confirm") stopPlay();
   if (r.arrived) stopPlay();
   return r;
 }
+// the written report of a finished reconnaissance, shown once in the chat (not spoken: the summary is)
+let reportShown = null;
+function showReport(m) {
+  if (!m || m.kind !== "recon" || !["done", "cancelled"].includes(m.state) || !m.text || reportShown === m.text) return;
+  reportShown = m.text;
+  bubble("sys", "<b>정찰 보고</b><br>" + esc(m.text).replace(/\n/g, "<br>"));
+}
 function missionText(m) {
   if (!m) return "";
   if (m.kind === "evacuate") return `대피${m.blocks && m.blocks.length ? ` (막힘 ${m.blocks.length})` : ""} · `;
-  return `수색 ${Math.min(m.i + 1, m.n)}/${m.n} · `;
+  return `${m.kind === "recon" ? "정찰" : "수색"} ${Math.min(m.i + 1, m.n)}/${m.n} · `;
 }
 function stopPlay() { if (timer) clearInterval(timer); timer = null; }
 $("stopwalk").onclick = stopPlay;
@@ -387,6 +395,7 @@ async function livePoll() {
   if (liveSeq !== null) for (const [, t] of d.say) { bubble("sys", esc(t)); speak(t); }
   liveSeq = d.seq;
   const st = d.state;
+  if (st) showReport(st.mission);
   // guidance started elsewhere (another page, a phone) shows here too
   if (!walking && st && !st.arrived) { setWalk({goal: st.goal, route: st.route, remaining_m: st.remaining_m}); $("play").disabled = true; draw(); }
   if (walking && st) {

@@ -19,6 +19,16 @@ Evacuation / casualty evacuation route ('가장 가까운 출구로 대피', '�
     st = m.control("길이 막혔어", pose)  # closes the passage ahead and re-plans (maybe to another goal)
     st = m.control("다른 출구로 가자", pose)  # leaves this goal out
 
+Area reconnaissance with a report ('원형 복도 정찰하고 보고해', '이 층 정찰해'):
+
+    m = ReconMission(idx, areas=None)  # None = every named area of the floor
+    st = m.start(pose)                 # visiting order of the areas, guided to the first
+    st = m.control("특이사항, 문이 열려 있어", pose)   # a note for this area; '이상 없음' / '다음' / '그만'
+
+On arrival the facts of the area are said from the map (exits, safety equipment, the most common objects, objects
+whose state needs an action); the user adds what differs ('특이사항 ...') or says '이상 없음'. The report (m.report()
+['text']) is the map's facts with the user's notes, written by code.
+
 A blocked passage: the places within block_r m (walking) of the route point ahead_m in front of the user are
 closed; routes and the choice of goal then use the graph without them, for the rest of the mission.
 Everything is code; no model call inside.
@@ -28,10 +38,12 @@ from __future__ import annotations
 import itertools
 import re
 import time
+from collections import Counter
 
 import numpy as np
 
 from vlmbaseline.spatial.follow import Follower, josa, ko_name
+from vlmbaseline.spatial.names import KO
 
 FOUND = re.compile(r"(네|응|예)?(찾았어요?|찾았습니다|찾았다|찾음|있어요|있어|있습니다|있음|있다|확인(했어요?|했습니다|함|완료)?"
                    r"|발견(했어요?|했습니다)?|봤어요?|보여요?|보입니다)")
@@ -544,5 +556,260 @@ class EvacMission:
                 "goal": self.goal and self.goal["name"], "i": 0, "n": 1,
                 "blocks": [{"xy": b["xy"], "places": len(b["places"]), "t_s": b["t_s"]} for b in self.blocks],
                 "dropped": [c[1] for c in self.dropped], "plan_m": round(getattr(self, "plan_m", 0.0), 1),
+                "walked_m": round(self.walked_m, 1),
+                "elapsed_s": round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0}
+
+
+# ================================================================ reconnaissance
+EXIT_OBJ = ("door", "glass door", "elevator", "stairs", "staircase", "emergency exit")
+SAFETY = ("fire extinguisher", "fire alarm", "first aid kit", "emergency light", "exit sign")
+NOTE = re.compile(r"^\s*(특이\s*사항|이상\s*있음|이상\s*있어|보고|메모|기록)\s*[:：,.]?\s*(.*)$", re.S)
+NO_ISSUE = re.compile(r"(이상|특이사항)(없음|없어요?|없습니다|무)|확인(완료|했어요?|함)?|됐어|다봤어|다봤습니다")
+
+
+def area_facts(idx, aid):
+    """What the map says about an area: exits, safety equipment, common objects, objects that need an action."""
+    from vlmbaseline.spatial.tools import SKIP_LANDMARK, action_of
+    objs = [o for o in idx.s.objects if idx.area_of.get(o.place) == aid]
+
+    def nm(o):
+        return f"{ko_name((o.vlm or {}).get('이름'), o.label)}({o.symbol})"
+
+    exits = [o for o in objs if o.label in EXIT_OBJ and (not (o.vlm or {}).get("이름") or EXIT_NAME.search(o.vlm["이름"]))]
+    safety = [o for o in objs if o.label in SAFETY]
+    common = Counter(KO.get(o.label, o.label) for o in objs if o.label not in SKIP_LANDMARK and o.label not in EXIT_OBJ
+                     and o.label not in SAFETY)
+    check = [(o, action_of(o)) for o in objs]
+    check = [(o, a) for o, a in check if a]
+    r = idx.s.areas[aid]
+    return {"area": aid, "name": r.get("이름") or f"구역 {aid}", "kind": r.get("종류"),
+            "exits": [nm(o) for o in exits], "safety": [nm(o) for o in safety],
+            "common": [f"{k} {v}" for k, v in common.most_common(3)],
+            "check": [{"object": nm(o), "state": (o.vlm or {}).get("상태"), "action": a} for o, a in check],
+            "objects": len(objs)}
+
+
+def _kinds(names):
+    """['문(O1)', '문(O2)', '엘리베이터(O3)'] -> '문 2, 엘리베이터 1'."""
+    c = Counter(re.sub(r"\(O\d+\)$", "", n) for n in names)
+    return ", ".join(f"{k} {v}" for k, v in c.items())
+
+
+def facts_text(f):
+    """The facts of an area as said on arrival."""
+    parts = [f"출입구 {_kinds(f['exits'])}" if f["exits"] else "출입구 없음"]
+    if f["safety"]:
+        parts.append(f"안전 장비 {_kinds(f['safety'])}")
+    if f["common"]:
+        parts.append("주요 물체 " + ", ".join(f["common"]))
+    if f["check"]:
+        parts.append("점검 필요 " + ", ".join(f"{c['object']} {c['state']}" for c in f["check"][:3]))
+    return ". ".join(parts) + "."
+
+
+def recon_areas(idx, areas=None, max_areas=15):
+    """Area ids to visit: the named areas given (names or ids, comma-separated or a list), or every area."""
+    if areas in (None, "", []):
+        return list(idx.s.areas)[:max_areas]
+    out = []
+    for a in split_labels(areas):
+        aid = idx._area_arg(a)  # KeyError / ValueError when it is no area
+        if aid not in out:
+            out.append(aid)
+    return out[:max_areas]
+
+
+def order_areas(idx, src, aids):
+    """Visiting order of areas: each by its place nearest the area's middle, ordered like the search targets."""
+    from types import SimpleNamespace
+    reps = []
+    for aid in aids:
+        ps = [p for p in idx.s.areas[aid].get("places", []) if p in idx.adj]
+        if not ps:
+            continue
+        c = np.mean([idx.place[p].center[:2] for p in ps], axis=0)
+        p = min(ps, key=lambda q: float(np.linalg.norm(idx.place[q].center[:2] - c)))
+        reps.append(SimpleNamespace(place=p, symbol=aid))
+    order, walk, greedy = order_targets(idx, src, reps)
+    return [o.symbol for o in order], walk, greedy
+
+
+def recon_plan(idx, areas=None, pose=None):
+    """What recon_mission tells the model: the areas in visiting order and the walk."""
+    pose = pose or idx.pose
+    if pose is None:
+        return {"error": "현재 위치를 모릅니다. 사용자에게 어디에 있는지 물어보세요."}
+    if not idx.s.areas:
+        return {"error": "구역 정보가 없습니다"}
+    aids = recon_areas(idx, areas)
+    order, walk, _ = order_areas(idx, idx._pose_place(pose), aids)
+    if not order:
+        return {"error": "갈 수 있는 구역이 없습니다"}
+    return {"mission": "recon", "count": len(order), "walking_m": round(walk, 1),
+            "areas": [idx.s.areas[a].get("이름") or f"구역 {a}" for a in order],
+            "note": "the server now guides the user to each area, says what the map has there and records the user's "
+                    "notes; the report is written by code at the end"}
+
+
+class ReconMission:
+    RESULT_KO = {"ok": "이상 없음", "note": "특이사항", "skipped": "건너뜀", "unconfirmed": "확인 안 함"}
+
+    def __init__(self, idx, areas=None, leave_m=6.0, **follow_kw):
+        self.idx, self.areas_arg, self.leave_m, self.follow_kw = idx, areas, leave_m, follow_kw
+        self.arrived, self.state, self.reroutes = False, "planning", 0
+        self.results, self.notes = [], []
+        self.walked_m, self.last, self.f = 0.0, None, None
+
+    def start(self, pose):
+        aids = recon_areas(self.idx, self.areas_arg)
+        self.src_place = self.idx._pose_place(pose)
+        self.order, self.plan_m, self.greedy_m = order_areas(self.idx, self.src_place, aids)
+        if not self.order:
+            raise ValueError("정찰할 구역이 없습니다")
+        self.t0, self.i, self.last = time.time(), 0, tuple(pose)
+        self.facts = {a: area_facts(self.idx, a) for a in self.order}
+        self.name = f"정찰 {len(self.order)}개 구역"
+        head = f"{len(self.order)}개 구역을 정찰합니다. 걷는 거리는 약 {nav_half(self.plan_m):g} m입니다."
+        return self._go(pose, head, started=True)
+
+    def _cur(self):
+        return self.facts[self.order[self.i]]["name"]
+
+    def _go(self, pose, head="", started=False):
+        aid = self.order[self.i]
+        lead = f"{self.i + 1}번째, " if len(self.order) > 1 else ""
+        if self.idx.area_of.get(self.idx._pose_place(pose)) == aid:  # already in it
+            self.f = None
+            st = self._arrive(pose, [" ".join(x for x in (head, f"{lead}{self._cur()}입니다.") if x)])
+            return self._state(st, started=started)
+        self.f = Follower(self.idx, area=aid, **self.follow_kw)
+        st = self.f.start(pose)
+        self.state = "going"
+        st["say"] = [" ".join(x for x in (head, lead + st["say"][0]) if x)]
+        return self._state(st, started=started)
+
+    def _arrive(self, pose, say):
+        self.state, self.at, self.cur_notes = "confirm", np.asarray(pose[:2], float), []
+        f = self.facts[self.order[self.i]]
+        ask = ("지도와 다른 점은 '특이사항'으로 시작해 말하고, 없으면 '이상 없음'이라고 말해 주세요." if not self.results
+               else "다른 점은 '특이사항', 없으면 '이상 없음'.")
+        say = say + [f"{f['name']}: {facts_text(f)} {ask}"]
+        return {"say": say, "arrived": False, "remaining_m": 0.0, "next": None, **self._route()}
+
+    def _record(self, result):
+        if self.cur_notes and result in ("ok", "skipped", "unconfirmed"):
+            result = "note"
+        f = self.facts[self.order[self.i]]
+        self.results.append({"area": f["area"], "name": f["name"], "result": result, "notes": list(self.cur_notes),
+                             "t_s": round(time.time() - self.t0, 1)})
+
+    def _next(self, pose, say_first):
+        self.i += 1
+        if self.i >= len(self.order):
+            st = self._finish("done")
+            st["say"] = [" ".join([say_first, st["say"][0]]).strip()]
+            return st
+        st = self._go(pose)
+        st["say"] = [" ".join([say_first, "다음은 " + st["say"][0]]).strip()] + st["say"][1:]
+        return st
+
+    def _finish(self, why):
+        self.arrived, self.state, self.f = True, why, None
+        cnt = Counter(r["result"] for r in self.results)
+        parts = [f"{self.RESULT_KO[k]} {cnt[k]}" for k in self.RESULT_KO if cnt[k]]
+        head = "정찰을 마쳤습니다." if why == "done" else "정찰을 그만둡니다."
+        txt = f"{head} {len(self.order)}개 구역 중 " + (", ".join(parts) if parts else "확인한 구역 없음") + "."
+        notes = [f"{r['name']} - {n}" for r in self.results for n in r["notes"]]
+        if notes:
+            txt += " 특이사항: " + "; ".join(notes[:3]) + "."
+        nchk = sum(len(self.facts[r["area"]]["check"]) for r in self.results)
+        if nchk:
+            txt += f" 지도상 점검이 필요한 물체 {nchk}개."
+        if why != "done" and len(self.results) < len(self.order):
+            txt += f" 남은 구역 {len(self.order) - len(self.results)}개."
+        return self._state({"say": [txt], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                            "goal": self.name, "progress_m": 0.0})
+
+    def update(self, pose):
+        if self.arrived:
+            return self._state({"say": [], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                                "goal": self.name})
+        if self.last is not None:
+            self.walked_m += float(np.hypot(pose[0] - self.last[0], pose[1] - self.last[1]))
+        self.last = tuple(pose)
+        if self.state == "going":
+            st = self.f.update(pose)
+            self.reroutes += bool(st.get("rerouted"))
+            if st["arrived"]:
+                return self._state(self._arrive(pose, st["say"]))
+            return self._state(st)
+        if np.linalg.norm(np.asarray(pose[:2]) - self.at) > self.leave_m:
+            self._record("unconfirmed")
+            return self._next(pose, f"{self._cur()}: 확인 없이 지나갔습니다.")
+        return self._state({"say": [], **self._route()})
+
+    def control(self, text, pose=None):
+        if self.arrived:
+            return None
+        pose = tuple(pose) if pose else self.last
+        n = _norm(text)
+        if "?" not in text and CANCEL.fullmatch(n):
+            st = self._finish("cancelled")
+            return dict(st, answer=st["say"][0])
+        if STATUS.search(text):
+            k = len(self.results)
+            txt = f"{len(self.order)}개 구역 중 {k}개를 확인했고 {len(self.order) - k}개 남았습니다. 지금은 {self._cur()}"
+            txt += "에서 확인을 기다립니다." if self.state == "confirm" else "로 가고 있습니다."
+            return self._state({"say": [], **self._route()}, answer=txt)
+        if "?" in text:
+            return None
+        if SKIP.fullmatch(n):
+            said = f"{self._cur()}: 특이사항을 기록했습니다." if getattr(self, "cur_notes", None) and self.state == "confirm" \
+                else f"{josa(self._cur(), ('은', '는'))} 넘어갑니다."
+            self._record("skipped")
+            st = self._next(pose, said)
+            return dict(st, answer=st["say"][0])
+        if self.state == "confirm":
+            m = NOTE.match(text.strip())
+            if NO_ISSUE.fullmatch(n):
+                self._record("ok")
+                st = self._next(pose, f"{self._cur()}: " + ("특이사항을 기록했습니다." if self.cur_notes else "이상 없음으로 기록했습니다."))
+                return dict(st, answer=st["say"][0])
+            if m and m.group(2).strip(" .,!"):
+                self.cur_notes.append(m.group(2).strip(" .,!"))
+                txt = "기록했습니다. 더 있으면 '특이사항'으로 말하고, 끝났으면 '다음'이라고 말해 주세요."
+                return self._state({"say": [txt], **self._route()}, answer=txt)
+        return None
+
+    def _route(self):
+        if self.f is None:
+            return {"arrived": self.arrived, "remaining_m": 0.0, "next": None, "route": [], "goal": self.name}
+        return {"arrived": False, "remaining_m": 0.0 if self.state == "confirm" else round(max(0.0, self.f.total - self.f.s), 1),
+                "next": None, "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line],
+                "goal": self.f.name}
+
+    def _state(self, st, started=False, answer=None):
+        st = dict(st)
+        st["mission"] = self.report()
+        if started:
+            st["started"] = True
+        if answer is not None:
+            st["answer"] = answer
+        return st
+
+    def report(self):
+        order = getattr(self, "order", [])
+        facts = getattr(self, "facts", {})
+        lines = []
+        for r in self.results:
+            f = facts[r["area"]]
+            line = f"- {f['name']} ({self.RESULT_KO[r['result']]}): {facts_text(f)}"
+            if r["notes"]:
+                line += " 특이사항: " + "; ".join(r["notes"]) + "."
+            lines.append(line)
+        return {"kind": "recon", "name": getattr(self, "name", None), "state": self.state,
+                "i": getattr(self, "i", 0), "n": len(order),
+                "areas": [facts[a]["name"] for a in order] if facts else [], "results": list(self.results),
+                "text": "\n".join(lines), "plan_m": round(getattr(self, "plan_m", 0.0), 1),
                 "walked_m": round(self.walked_m, 1),
                 "elapsed_s": round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0}

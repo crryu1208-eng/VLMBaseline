@@ -197,3 +197,44 @@ def test_evac_other_goal_no_way_and_cancel(idx):
         if m.arrived:
             break
     assert m.state == "no_way" and "대피 지점이 없습니다" in st["answer"]
+
+
+# ---------------------------------------------------------------- reconnaissance
+def test_recon_facts_from_the_map(idx):
+    if not idx.s.areas:
+        pytest.skip("no areas")
+    for aid in idx.s.areas:
+        f = M.area_facts(idx, aid)
+        for s in [x[x.index("(") + 1:-1] for x in f["exits"] + f["safety"]]:
+            assert idx.area_of.get(idx.obj[s].place) == aid  # nothing from another area
+    if "O416" in idx.obj and (idx.obj["O416"].vlm or {}).get("이름") == "벽":  # with VLM names attached
+        assert all("O416" not in x for aid in idx.s.areas for x in M.area_facts(idx, aid)["exits"])
+
+
+def test_recon_walk_notes_and_report(idx):
+    if not idx.s.areas:
+        pytest.skip("no areas")
+    names = [r["이름"] for r in idx.s.areas.values() if r.get("이름")]
+    names = [n for n in names if names.count(n) == 1][:3]
+    m = M.ReconMission(idx, ", ".join(names))
+    st = m.start(start_pose(idx))
+    assert "개 구역을 정찰합니다" in st["say"][0]
+    plan = []
+    while not m.arrived:
+        if m.state == "going":
+            pose = walk_to_confirm(m, st)
+        assert m.state == "confirm" and "출입구" in " ".join(m._arrive(pose, [])["say"])
+        if not plan:
+            assert "기록했습니다" in m.control("특이사항, 문이 열려 있음", pose)["answer"]
+            assert m.control("저기 뭐야?", pose) is None  # a question goes to the agent
+            st = m.control("다음", pose)
+            assert "특이사항을 기록했습니다" in st["answer"]
+            plan.append("note")
+        else:
+            st = m.control("이상 없음", pose)
+            plan.append("ok")
+    rep = m.report()
+    assert rep["state"] == "done" and [r["result"] for r in rep["results"]] == plan
+    assert rep["results"][0]["notes"] == ["문이 열려 있음"]
+    assert len(rep["text"].splitlines()) == len(plan) and "문이 열려 있음" in rep["text"].splitlines()[0]
+    assert "정찰을 마쳤습니다" in st["say"][0]

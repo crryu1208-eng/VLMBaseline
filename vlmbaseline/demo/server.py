@@ -23,7 +23,7 @@ from vlmbaseline.demo.eventlog import EventLog, compact_trace, wav_seconds
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.follow import Follower
-from vlmbaseline.spatial.mission import EvacMission, SearchMission
+from vlmbaseline.spatial.mission import EvacMission, ReconMission, SearchMission
 from vlmbaseline.spatial.tools import SpatialIndex
 
 HERE = Path(__file__).parent
@@ -142,7 +142,7 @@ class Demo:
         idx = self.idx[name]
         t = time.perf_counter()
         m = self.follow.get(name)
-        if isinstance(m, (SearchMission, EvacMission)) and not m.arrived:
+        if isinstance(m, (SearchMission, EvacMission, ReconMission)) and not m.arrived:
             with self.flock:  # 찾음 / 없음 / 다음 / 그만 / 몇 개 남았어: answered by the mission, no model
                 st = m.control(q, pose)
             if st is not None:
@@ -184,12 +184,14 @@ class Demo:
             return None
         for tr in reversed(trace):
             r = tr.get("result")
-            if tr["tool"] not in ("guide_me", "search_mission", "evacuate") or not isinstance(r, dict) or "error" in r:
+            if tr["tool"] not in ("guide_me", "search_mission", "evacuate", "recon_mission") or not isinstance(r, dict) or "error" in r:
                 continue
             if tr["tool"] == "search_mission":
                 f = SearchMission(self.idx[name], tr["args"].get("labels", ""), tr["args"].get("area"))
             elif tr["tool"] == "evacuate":
                 f = EvacMission(self.idx[name], tr["args"].get("goal"))
+            elif tr["tool"] == "recon_mission":
+                f = ReconMission(self.idx[name], tr["args"].get("areas"))
             elif isinstance(r.get("goal"), dict) and r["goal"].get("symbol"):
                 f = Follower(self.idx[name], goal=r["goal"]["symbol"])
             elif isinstance(r.get("goal_area"), dict):
