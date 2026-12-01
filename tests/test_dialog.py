@@ -94,3 +94,14 @@ def test_mission_labels_from_the_question(idx):
     assert a["labels"] == labs[0]
     a = ag._mission_args("의자 다 찾아줘", {"labels": "chair"}, {7: "사무실"})
     assert a["area"] == "사무실"
+
+
+def test_evac_goal_from_the_question(idx):
+    from vlmbaseline.spatial.agent import Agent
+    ag = Agent.__new__(Agent)
+    ag.idx = idx
+    assert ag._evac_args("부상자 후송해야 해. 가장 가까운 출구로 안내해.", {"goal": "exit"}, {}) == {}  # 상자 in 부상자
+    assert ag._evac_args("로비로 대피하자", {"goal": "로비"}, {}) == {"goal": "로비"}
+    assert ag._evac_args("A 구역으로 대피", {"goal": "x"}, {3: "A 구역"}) == {"goal": "A 구역"}
+    if "box" in idx.labels:
+        assert ag._evac_args("상자 쪽으로 대피해", {}, {}) == {"goal": "box"}

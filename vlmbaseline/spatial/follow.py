@@ -48,10 +48,22 @@ def ko_name(name, label):
     return name or KO.get(label, label)
 
 
+def _seg_near(a, b, xy, r):
+    """Segment a-b passes within r of xy."""
+    a, b, xy = np.asarray(a, float), np.asarray(b, float), np.asarray(xy, float)
+    v = b - a
+    L2 = float(np.dot(v, v))
+    t = 0.0 if L2 < 1e-12 else float(np.clip(np.dot(xy - a, v) / L2, 0.0, 1.0))
+    return float(np.linalg.norm(a + t * v - xy)) < r
+
+
 class Follower:
+    FINE = ({"min_leg": 0.3, "eps": 0.2, "min_turn": 15.0}, {"min_leg": 0.0, "eps": 0.0, "min_turn": 0.0})
+
     def __init__(self, idx, goal=None, label=None, area=None, off_m=2.5, detour_m=3.0, ahead_m=6.0, now_m=2.0,
-                 arrive_m=1.5):
+                 arrive_m=1.5, avoid=()):
         self.idx, self.goal, self.label, self.area = idx, goal, label, area
+        self.avoid = list(avoid)  # [(xy, r)]: points the straightened legs must not cut through (blocked passages)
         self.detour_m = detour_m
         self.off_m, self.ahead_m, self.now_m, self.arrive_m = off_m, ahead_m, now_m, arrive_m
         self.arrived = False
@@ -94,8 +106,9 @@ class Follower:
         lm = [(c.symbol, c.label, (c.vlm or {}).get("이름"), c.center[:2], float(np.prod(c.size)))
               for c in idx.s.objects if c.symbol != self.sym and c.label not in SKIP_LANDMARK]
         body = pts[:-1] if self.sym is not None and len(pts) > 2 else pts
-        self.steps, _ = nav.steps(body, pose[2], lm, area_at=idx._area_name_at)
-        lg = nav.legs(body)
+        leg_kw = self._leg_kw(body)
+        self.steps, _ = nav.steps(body, pose[2], lm, area_at=idx._area_name_at, leg_kw=leg_kw)
+        lg = nav.legs(body, **leg_kw)
         corners = [lg[0][0]] + [b for _, b in lg]
         if self.sym is not None and np.linalg.norm(self.goal_xy - corners[-1]) > 0.3:
             corners.append(self.goal_xy)
@@ -120,6 +133,14 @@ class Follower:
             t["said_ahead"] = t["said_now"] = True
             text = text[:-1] + ", 그다음 " + self._leg_text(self.steps[t["step"]])
         return self._state(pose, [text], started=True)
+
+    def _leg_kw(self, body):
+        """legs() arguments: the usual straightening, or finer when it would cut through an avoided point (the
+        place path goes around a blocked passage, a straightened leg may not)."""
+        for kw in ({},) + self.FINE:
+            if not self.avoid or not any(_seg_near(a, b, xy, r) for a, b in nav.legs(body, **kw) for xy, r in self.avoid):
+                return kw
+        return self.FINE[-1]
 
     # ------------------------------------------------------------ text
     def _leg_text(self, st, lead=False):

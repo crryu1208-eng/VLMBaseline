@@ -111,3 +111,89 @@ def test_area_limits_targets(idx):
     inside, a2 = M.targets_of(idx, ["door"], aid)
     assert a2 == aid and 0 < len(inside) <= len(objs)
     assert all(idx.area_of.get(o.place) == aid for o in inside)
+
+
+# ---------------------------------------------------------------- evacuation
+def far_pose(idx, goals):
+    """A keyframe pose far (by walking) from the nearest goal, so there is a way to block."""
+    from vlmbaseline.spatial import nav
+    for k in range(0, len(idx.s.keyframes), 10):
+        pose = nav.pose_from_T(idx.s.keyframes[k].world_T_sensor)
+        _, w = M.nearest_goal(idx, idx._pose_place(pose), goals)
+        if np.isfinite(w) and 10.0 < w < 25.0:
+            m = M.EvacMission(idx)
+            st = m.start(pose)
+            pts = walk_route(st["route"])
+            for p in pts[:len(pts) // 3]:
+                m.update(p)
+            m.control("길이 막혔어", pts[len(pts) // 3 - 1])
+            if m.state == "going":  # a way round exists from here
+                return pose
+    return None
+
+
+def test_evac_goes_to_the_nearest_exit(idx):
+    goals = M.evac_goals(idx)
+    if not goals:
+        pytest.skip("no exits on this map")
+    assert all(g["name"] != "벽(O416)" for g in goals)  # an 'elevator' the VLM called a wall is no exit
+    pose = start_pose(idx)
+    plan = M.evac_plan(idx, None, pose)
+    dist, _ = idx._dijkstra(idx._pose_place(pose))
+    assert plan["walking_m"] == round(min(M.goal_walk(idx, dist, g) for g in goals), 1)
+    named = M.evac_goals(idx, "엘리베이터")
+    assert named and all(g["kind"] == "object" and idx.obj[g["ref"]].label == "elevator" for g in named)
+
+
+def test_evac_block_replans_around(idx):
+    goals = M.evac_goals(idx)
+    if not goals:
+        pytest.skip("no exits on this map")
+    pose = far_pose(idx, goals)
+    if pose is None:
+        pytest.skip("no start with a way round")
+    m = M.EvacMission(idx)
+    st = m.start(pose)
+    assert "대피 지점" in st["say"][0]
+    pts = walk_route(st["route"])
+    for p in pts[:len(pts) // 3]:
+        m.update(p)
+    here = pts[len(pts) // 3 - 1]
+    st = m.control("앞이 막혔어요", here)
+    assert st is not None and "막힌 곳을 피해" in st["answer"] and m.blocks and m.view.closed
+    assert idx._pose_place(here) not in m.view.closed  # the user's own place stays open
+    # the new route keeps clear of the block point
+    from vlmbaseline.spatial.follow import _seg_near
+    line = np.asarray(st["route"])
+    assert not any(_seg_near(a, b, m.blocks[0]["xy"], 0.9) for a, b in zip(line[:-1], line[1:]))
+    assert "남았습니다" in m.control("얼마나 남았어?", here)["answer"]
+    assert m.control("저기 뭐가 있어?", here) is None  # a question goes to the agent
+    for p in walk_route(st["route"]):
+        st = m.update(p)
+        if m.arrived:
+            break
+    assert m.state == "done" and "대피 안내를 마칩니다" in st["say"][0] and "막힌 곳 1곳을 피했습니다" in st["say"][0]
+
+
+def test_evac_other_goal_no_way_and_cancel(idx):
+    goals = M.evac_goals(idx)
+    if len(goals) < 2:
+        pytest.skip("needs two exits")
+    pose = far_pose(idx, goals)
+    if pose is None:
+        pytest.skip("no start away from the exits")
+    m = M.EvacMission(idx)
+    st = m.start(pose)
+    first = m.goal
+    st = m.control("다른 출구로 가자", pose)
+    assert m.goal != first and "빼고 다시 안내합니다" in st["answer"]
+    st = m.control("그만", pose)
+    assert m.arrived and m.state == "cancelled" and "그만둡니다" in st["answer"]
+    # every exit left out: no way
+    m = M.EvacMission(idx)
+    m.start(pose)
+    for _ in range(len(goals)):
+        st = m.control("다른 곳으로 가자", pose)
+        if m.arrived:
+            break
+    assert m.state == "no_way" and "대피 지점이 없습니다" in st["answer"]

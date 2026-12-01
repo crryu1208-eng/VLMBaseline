@@ -39,7 +39,9 @@ POSE_RULE = """
 - 도구 결과에 warning이 있으면 그 내용을 답 첫머리에 알려 주세요.
 - 여러 물체를 '다 찾아', '수색해', '전부 확인해'처럼 차례로 찾아가는 임무는 search_mission을 한 번 호출하세요
   (labels는 영어 라벨을 쉼표로, 구역을 말했으면 area). 답은 몇 곳을 수색하는지와 걷는 거리만 짧게 말하세요.
-  차례 안내와 확인은 서버가 합니다."""
+  차례 안내와 확인은 서버가 합니다.
+- '대피', '후송', '탈출', '빠져나가야'처럼 위급한 이동은 evacuate를 한 번 호출하세요(목적지를 말했을 때만 goal).
+  답은 어디로(goal) 몇 m인지만 짧게 말하세요. 막힌 길 우회는 서버가 합니다."""
 
 def label_ko(l):
     """A label as the prompt lists it: 'sign(안내판)'."""
@@ -159,7 +161,7 @@ class Agent:
                               f"'{miss}'은(는) 물체가 아니라 구역 이름입니다. area 인자에 '{miss}'를 그대로 넣어 다시 안내하세요."}]}]
                     continue
                 tools_ran = {t["tool"] for t in trace}
-                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission"} \
+                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission", "evacuate"} \
                         and tools_ran & {"nearest", "find", "search", "object_info", "distance", "areas", "area_info",
                                          "where_am_i", "around_me"}:
                     way_fix = True  # looked things up but gave no walking route
@@ -187,6 +189,10 @@ class Agent:
                              {"role": "user", "content": [{"type": "text", "text":
                               f"목적지 기호({goal})를 넣어서 같은 안내를 다시 답하세요."}]}]
                     continue
+                if goal and goal not in text:  # asked once and still left out: said by code
+                    o = self.idx.obj.get(goal)
+                    nm = ((o.vlm or {}).get("이름") if o else None) or (KO.get(o.label, o.label) if o else "목적지")
+                    text = f"목적지는 {nm}({goal})입니다. " + text
                 return self._with_related(text, trace), trace
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             for name, args in calls:
@@ -197,6 +203,8 @@ class Agent:
                 else:
                     if name == "search_mission":
                         args = self._mission_args(question, args, asked_areas)
+                    elif name == "evacuate":
+                        args = self._evac_args(question, args, asked_areas)
                     res = self.idx.call(name, args)
                 trace.append({"tool": name, "args": args, "result": res})
                 msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(for_model(res), ensure_ascii=False)}]})
@@ -208,13 +216,29 @@ class Agent:
         q = question
         for n in asked_areas.values():
             q = q.replace(n, " ")  # '식물과 상자가 있는 사무 공간' is an area, not the label 'box'
-        hits = {l: n for l, n in KO.items() if n in q}
+        hits = {l: n for l, n in KO.items() if re.search(r"(?<![가-힣])" + re.escape(n), q)}  # not 상자 in 부상자
         said = [l for l, n in hits.items() if not any(n != m and n in m for m in hits.values())]
         if said and all(l in self.idx.labels for l in said):  # a name of no label here: leave it to the model
             args = dict(args, labels=", ".join(said))
         if not args.get("area") and len(asked_areas) == 1:
             args = dict(args, area=next(iter(asked_areas.values())))
         return args
+
+    def _evac_args(self, question, args, asked_areas):
+        """evacuate as the question says it: the area or the labels named in it, else the model's goal when its
+        words are in the question ('로비'), else none = the nearest exit (a goal such as 'exit' is no label here)."""
+        if len(asked_areas) == 1:
+            return {"goal": next(iter(asked_areas.values()))}
+        q = question
+        for n in asked_areas.values():
+            q = q.replace(n, " ")
+        hits = {l: n for l, n in KO.items() if re.search(r"(?<![가-힣])" + re.escape(n), q)}  # not 상자 in 부상자
+        said = [l for l, n in hits.items() if not any(n != m and n in m for m in hits.values())]
+        said = [l for l in said if l in self.idx.labels]
+        if said:
+            return {"goal": ", ".join(said)}
+        g = str(args.get("goal") or "").strip()
+        return {"goal": g} if g and g in question else {}
 
     @staticmethod
     def _with_related(text, trace):

@@ -82,7 +82,7 @@ without `pose`, guidance needs a start object named in the question.
 
 Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [docs/bench_2026-11-24_lab_merge.md](docs/bench_2026-11-24_lab_merge.md),
 [docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings);
-missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search).
+missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search), [docs/bench_2026-11-30_evac.md](docs/bench_2026-11-30_evac.md) (evacuation route with detour).
 
 ## Licenses
 

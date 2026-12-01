@@ -11,6 +11,16 @@ Steps: objects of the labels (in the area, reachable) -> visiting order (nearest
 distances) -> for each: guidance (Follower) -> arrival -> '찾음' or '없음' from the user (walking on more than
 leave_m without an answer = '확인 안 함') -> next -> report. '다음' skips, '그만' ends with a report of what was done.
 It has the Follower interface (start, update, arrived, name), so the demo server drives it like a guidance.
+
+Evacuation / casualty evacuation route ('가장 가까운 출구로 대피', '환자 후송, 엘리베이터까지'):
+
+    m = EvacMission(idx, goal=None)    # None = the exits of the map (elevator, glass door, lobby / stairs areas)
+    st = m.start(pose)                 # the nearest goal by walking, guided like a Follower
+    st = m.control("길이 막혔어", pose)  # closes the passage ahead and re-plans (maybe to another goal)
+    st = m.control("다른 출구로 가자", pose)  # leaves this goal out
+
+A blocked passage: the places within block_r m (walking) of the route point ahead_m in front of the user are
+closed; routes and the choice of goal then use the graph without them, for the rest of the mission.
 Everything is code; no model call inside.
 """
 from __future__ import annotations
@@ -29,6 +39,16 @@ NOT_FOUND = re.compile(r"(아니요?|아뇨)?(없어요?|없습니다|없음|없
 SKIP = re.compile(r"(다음|다음으로|다음거|다음꺼|건너뛰어|건너뛰기|건너뛰자|넘어가|넘어가자|패스)(요|줘|줘요|자)?")
 CANCEL = re.compile(r"(수색|임무)?(그만|그만해|그만하자|중지|중단|취소|멈춰|끝내|끝내자)(요|줘|줘요|해|해요|하자)?")
 STATUS = re.compile(r"몇\s*(개|곳)\s*남|남은\s*(거|곳|것)|진행\s*상황|어디까지\s*했")
+BLOCKED = re.compile(r"(앞|길|앞길|여기|이쪽|저쪽|그쪽|통로|복도|문)?(이|가|은|는|쪽|쪽이|쪽은)?"
+                     r"(다)?(막혔어요?|막혔습니다|막혔다|막혔네요?|막혔는데요?|막힘|막혀있어요?|막혀있습니다|막혀있음|"
+                     r"잠겼어요?|잠겨있어요?|잠김|못지나가요?|못지나갑니다|못가요?|못가겠어요?|지나갈수없어요?|통제(됐어요?|되어있어요?|중이에요?|중|됨)|"
+                     r"다른길로(가자|가줘|안내해줘?))")
+OTHER_GOAL = re.compile(r"다른(출구|곳|데|대피지점|대피소|엘리베이터|문|목적지)(로|으로)?"
+                        r"(가자|가줘|가요|갈래|안내해|안내해줘|안내해주세요|바꿔|바꿔줘)?")
+LEFT = re.compile(r"얼마나\s*남|몇\s*(m|미터)\s*남|남은\s*거리|어디로\s*가고")
+EXIT_LABELS = ("elevator", "glass door", "stairs", "staircase", "exit sign", "emergency exit")
+EXIT_AREA = re.compile(r"출입구|로비|계단|엘리베이터|비상구|현관")
+EXIT_NAME = re.compile(r"엘리베이터|승강기|문|계단|출구|비상구|현관")  # an exit object's VLM name, when it has one
 RESULT_KO = {"found": "찾음", "not_found": "없음", "skipped": "건너뜀", "unconfirmed": "확인 안 함"}
 
 
@@ -281,3 +301,248 @@ class SearchMission:
 def nav_half(m):
     from vlmbaseline.spatial import nav
     return nav.half_m(m)
+
+
+# ================================================================ evacuation
+class Closed:
+    """The index with some places closed (a blocked passage): Dijkstra does not enter them; the rest is the index."""
+
+    def __init__(self, idx, closed=None):
+        self._idx, self.closed = idx, set(closed or ())
+
+    def __getattr__(self, k):
+        return getattr(self._idx, k)
+
+    def _dijkstra(self, src):
+        import heapq
+        dist, prev, pq = {src: 0.0}, {}, [(0.0, src)]
+        while pq:
+            d, u = heapq.heappop(pq)
+            if d > dist[u]:
+                continue
+            for v, w in self._idx.adj[u]:
+                if v not in self.closed and d + w < dist.get(v, 1e18):
+                    dist[v], prev[v] = d + w, u
+                    heapq.heappush(pq, (d + w, v))
+        return dist, prev
+
+
+def evac_goals(idx, goal=None):
+    """Goals to evacuate to: [{'kind': 'object'|'area', 'ref': symbol|area id, 'name': ...}].
+    goal None = the exits of the map; else labels / symbols / area names, comma-separated or a list."""
+    out = []
+    if goal in (None, "", []):
+        for o in idx.s.objects:
+            nm = (o.vlm or {}).get("이름")
+            if o.label in EXIT_LABELS and (not nm or EXIT_NAME.search(nm)):  # not one the VLM called '벽'
+                out.append({"kind": "object", "ref": o.symbol, "name": f"{ko_name((o.vlm or {}).get('이름'), o.label)}({o.symbol})"})
+        for aid, r in idx.s.areas.items():
+            if EXIT_AREA.search(" ".join([r.get("이름") or "", r.get("종류") or ""])):
+                out.append({"kind": "area", "ref": aid, "name": r.get("이름") or f"구역 {aid}"})
+        return out
+    for g in split_labels(goal):
+        if g.upper() in idx.obj:
+            o = idx.obj[g.upper()]
+            out.append({"kind": "object", "ref": o.symbol, "name": f"{ko_name((o.vlm or {}).get('이름'), o.label)}({o.symbol})"})
+            continue
+        hit = idx._match(g)
+        if hit:
+            out += [{"kind": "object", "ref": o.symbol, "name": f"{ko_name((o.vlm or {}).get('이름'), o.label)}({o.symbol})"}
+                    for o in hit]
+            continue
+        aid = idx._area_arg(g)  # KeyError / ValueError when it is no area either
+        out.append({"kind": "area", "ref": aid, "name": idx.s.areas[aid].get("이름") or f"구역 {aid}"})
+    seen, uniq = set(), []
+    for c in out:
+        if (c["kind"], c["ref"]) not in seen:
+            seen.add((c["kind"], c["ref"]))
+            uniq.append(c)
+    return uniq
+
+
+def goal_walk(idx, dist, c):
+    """Walking m to a goal from a Dijkstra result (inf when it cannot be reached)."""
+    if c["kind"] == "object":
+        return dist.get(idx.obj[c["ref"]].place, np.inf)
+    ps = [p for p in idx.s.areas[c["ref"]].get("places", []) if p in dist]
+    return min((dist[p] for p in ps), default=np.inf)
+
+
+def nearest_goal(idx, src, goals):
+    """(goal, walking m) nearest by walking from place src, or (None, inf)."""
+    dist, _ = idx._dijkstra(src)
+    best = min(((goal_walk(idx, dist, c), k) for k, c in enumerate(goals)), default=(np.inf, None))
+    return (goals[best[1]] if best[1] is not None and np.isfinite(best[0]) else None), best[0]
+
+
+def evac_plan(idx, goal=None, pose=None):
+    """What the evacuate tool tells the model: the goal chosen (nearest by walking) and the other goals."""
+    pose = pose or idx.pose
+    if pose is None:
+        return {"error": "현재 위치를 모릅니다. 사용자에게 어디에 있는지 물어보세요."}
+    goals = evac_goals(idx, goal)
+    if not goals:
+        return {"error": "이 지도에는 출구로 표시된 곳(엘리베이터, 유리문, 로비, 계단)이 없습니다. 어디로 대피할지 "
+                         "(물체나 구역 이름) 사용자에게 물어보세요." if goal in (None, "", []) else "no such goal"}
+    dist, _ = idx._dijkstra(idx._pose_place(pose))
+    walks = sorted(((goal_walk(idx, dist, c), c) for c in goals), key=lambda t: t[0])
+    walks = [(w, c) for w, c in walks if np.isfinite(w)]
+    if not walks:
+        return {"error": "갈 수 있는 대피 지점이 없습니다"}
+    return {"mission": "evacuate", "goal": walks[0][1]["name"], "walking_m": round(float(walks[0][0]), 1),
+            "others": [{"goal": c["name"], "walking_m": round(float(w), 1)} for w, c in walks[1:5]],
+            "note": "the server now guides the user there; if the user says the way is blocked it re-plans"}
+
+
+class EvacMission:
+    def __init__(self, idx, goal=None, ahead_m=1.5, block_r=1.5, keep_m=0.9, **follow_kw):
+        self.idx, self.goal_arg, self.ahead_m, self.block_r, self.keep_m = idx, goal, ahead_m, block_r, keep_m
+        self.view = Closed(idx)
+        self.follow_kw = follow_kw
+        self.arrived = False
+        self.state = "planning"
+        self.reroutes = 0  # off the route (Follower)
+        self.blocks = []  # {'xy', 'places', 't_s'} per '막혔어'
+        self.dropped = []  # goals left out ('다른 출구')
+        self.goal = None
+        self.walked_m, self.last = 0.0, None
+        self.f = None
+
+    # ------------------------------------------------------------ steps
+    def start(self, pose):
+        self.goals = evac_goals(self.idx, self.goal_arg)
+        if not self.goals:
+            raise ValueError("대피할 곳이 없습니다")
+        self.t0 = time.time()
+        self.last = tuple(pose)
+        self.name = "대피"
+        st = self._plan(pose)
+        if st is None:
+            raise ValueError("갈 수 있는 대피 지점이 없습니다")
+        self.plan_m = self.f.total
+        if self.goal["kind"] == "area" and self.idx.area_of.get(self.idx._pose_place(pose)) == self.goal["ref"]:
+            st = self._finish("done", f"이미 대피 지점인 {self.goal['name']}에 있습니다.")
+            return self._state(st, started=True)
+        st["say"] = ["가장 가까운 대피 지점으로 안내합니다. " + st["say"][0]]
+        return self._state(st, started=True)
+
+    def _plan(self, pose):
+        """Nearest goal from this pose over the open graph and a new Follower to it; None when none is reachable."""
+        left = [c for c in self.goals if (c["kind"], c["ref"]) not in self.dropped]
+        src = self.idx._pose_place(pose)
+        c, w = nearest_goal(self.view, src, left)
+        if c is None:
+            return None
+        self.goal, self.goal_m = c, float(w)
+        kw = {"goal": c["ref"]} if c["kind"] == "object" else {"area": c["ref"]}
+        avoid = [(b["xy"], self.keep_m) for b in self.blocks]
+        self.f = Follower(self.view, **kw, avoid=avoid, **self.follow_kw)
+        self.name = f"대피: {c['name']}"
+        self.state = "going"
+        return self.f.start(pose)
+
+    def _finish(self, why, text):
+        self.arrived, self.state = True, why
+        self.f = None
+        return self._state({"say": [text], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                            "goal": self.name, "progress_m": 0.0})
+
+    def _summary(self, avoided=True):
+        txt = f"걸은 거리 약 {nav_half(self.walked_m):g} m"
+        if self.blocks:
+            txt += f", 막힌 곳 {len(self.blocks)}곳" + ("을 피했습니다" if avoided else "")
+        return txt + "."
+
+    def _block(self, pose):
+        """Close the passage ahead on the route: the places within block_r (walking) of the route point ahead_m
+        in front of the user, except the user's own place."""
+        f = self.f
+        s = min(f.s + self.ahead_m, f.total)
+        k = int(np.clip(np.searchsorted(f.cum, s) - 1, 0, len(f.seg_len) - 1))
+        L = f.seg_len[k]
+        p = f.line[k] + (f.line[k + 1] - f.line[k]) * ((s - f.cum[k]) / L if L > 1e-9 else 0.0)
+        me = self.idx._pose_place(pose)
+        ids = [q for q in self.idx.adj if q not in self.view.closed and q != me]
+        c = np.array([self.idx.place[q].center[:2] for q in ids])
+        at = ids[int(np.linalg.norm(c - p, axis=1).argmin())]
+        d, _ = self.view._dijkstra(at)
+        shut = {q for q, w in d.items() if w <= self.block_r} - {me}
+        self.view.closed |= shut
+        self.blocks.append({"xy": [round(float(p[0]), 2), round(float(p[1]), 2)], "places": sorted(shut),
+                            "t_s": round(time.time() - self.t0, 1)})
+
+    def _replan(self, pose, head):
+        old, old_left = self.goal, self.f.total - self.f.s if self.f else 0.0
+        st = self._plan(pose)
+        if st is None:
+            st = self._finish("no_way", f"{head} 막히지 않은 길로 갈 수 있는 대피 지점이 없습니다. 주변 사람에게 도움을 "
+                                        f"요청하세요. {self._summary(avoided=False)}")
+            return dict(st, answer=st["say"][0])
+        change = f"대피 지점을 {josa(self.goal['name'], ('으로', '로'))} 바꿉니다. " if self.goal != old else ""
+        more = self.f.total - old_left
+        extra = f"약 {nav_half(more):g} m 더 걷습니다. " if more >= 1.0 and self.goal == old else ""
+        st["say"] = [f"{head} {change}{extra}{st['say'][0]}"]
+        return self._state(st, answer=st["say"][0])
+
+    # ------------------------------------------------------------ Follower interface
+    def update(self, pose):
+        if self.arrived:
+            return self._state({"say": [], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                                "goal": self.name})
+        if self.last is not None:
+            self.walked_m += float(np.hypot(pose[0] - self.last[0], pose[1] - self.last[1]))
+        self.last = tuple(pose)
+        st = self.f.update(pose)
+        self.reroutes += bool(st.get("rerouted"))
+        if st["arrived"]:
+            arr = st["say"][-1] if st["say"] else ""
+            out = self._finish("done", f"{arr} 대피 안내를 마칩니다. {self._summary()}".strip())
+            out["arrived_say"] = arr
+            return out
+        return self._state(st)
+
+    def control(self, text, pose=None):
+        """'막혔어' (re-plan around), '다른 출구로' (another goal), '얼마나 남았어', '그만'; None = not for the mission."""
+        if self.arrived:
+            return None
+        pose = tuple(pose) if pose else self.last
+        n = _norm(text)
+        if "?" not in text and CANCEL.fullmatch(n):
+            st = self._finish("cancelled", f"대피 안내를 그만둡니다. {self._summary()}")
+            return dict(st, answer=st["say"][0])
+        if LEFT.search(text) or STATUS.search(text):
+            txt = f"{self.goal['name']}까지 약 {nav_half(max(0.0, self.f.total - self.f.s)):g} m 남았습니다."
+            return self._state({"say": [], **self._route()}, answer=txt)
+        if "?" in text:
+            return None
+        if BLOCKED.fullmatch(n):
+            self._block(pose)
+            return self._replan(pose, "막힌 곳을 피해 다시 안내합니다.")
+        if OTHER_GOAL.fullmatch(n):
+            self.dropped.append((self.goal["kind"], self.goal["ref"]))
+            return self._replan(pose, f"{josa(self.goal['name'], ('은', '는'))} 빼고 다시 안내합니다.")
+        return None
+
+    # ------------------------------------------------------------ state
+    def _route(self):
+        if self.f is None:
+            return {"arrived": self.arrived, "remaining_m": 0.0, "next": None, "route": [], "goal": self.name}
+        return {"arrived": False, "remaining_m": round(max(0.0, self.f.total - self.f.s), 1), "next": None,
+                "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line], "goal": self.f.name}
+
+    def _state(self, st, started=False, answer=None):
+        st = dict(st)
+        st["mission"] = self.report()
+        if started:
+            st["started"] = True
+        if answer is not None:
+            st["answer"] = answer
+        return st
+
+    def report(self):
+        return {"kind": "evacuate", "name": self.name if self.goal else None, "state": self.state,
+                "goal": self.goal and self.goal["name"], "i": 0, "n": 1,
+                "blocks": [{"xy": b["xy"], "places": len(b["places"]), "t_s": b["t_s"]} for b in self.blocks],
+                "dropped": [c[1] for c in self.dropped], "plan_m": round(getattr(self, "plan_m", 0.0), 1),
+                "walked_m": round(self.walked_m, 1),
+                "elapsed_s": round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0}

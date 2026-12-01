@@ -401,6 +401,13 @@ class SpatialIndex:
         self._need_pose()
         return plan(self, labels, area)
 
+    def evacuate(self, goal=None):
+        """Evacuation guidance from the user's pose: the nearest exit (or of the given goals) by walking; the demo
+        server then guides and re-plans around blocked passages (spatial/mission.py EvacMission)."""
+        from vlmbaseline.spatial.mission import evac_plan
+        self._need_pose()
+        return evac_plan(self, goal)
+
     def areas(self, query=None, k=20):
         """Areas of the floor (name, kind, one sentence); with a query, the best matching areas first."""
         out = []
@@ -512,6 +519,13 @@ POSE_TOOLS = [
        "('가장 가까운 X까지' = guide_me).",
        labels=dict(S, description="English labels, comma-separated, e.g. 'fire extinguisher, trash can'"),
        area={"type": "string", "description": "only this area: id or name in Korean (optional)", "optional": True}),
+    _t("evacuate", "Start evacuation / casualty evacuation guidance: from the user to the nearest exit by walking "
+       "(elevator, glass door, lobby, stairs), or to the nearest of the given goal; the server guides and, when the "
+       "user says the way is blocked, re-plans around it. Use for '대피해야 해', '가장 가까운 출구로 대피', '환자 후송, "
+       "엘리베이터까지 데려가', '로비로 대피하자', '여기서 빠져나가야 해'. Not for ordinary guidance without "
+       "evacuation (= guide_me).",
+       goal={"type": "string", "description": "only when the user named where to go: English label, object symbol "
+             "or area name in Korean; leave out for the nearest exit", "optional": True}),
     _t("where_am_i", "The area the user is in now (name, kind, description, neighbouring areas) and the closest "
        "objects with their direction. Use for '여기가 어디야?', '지금 어디쯤이야?'."),
     _t("around_me", "Objects around the user now, with direction relative to where they face (앞, 왼쪽, 오른쪽 뒤, "
