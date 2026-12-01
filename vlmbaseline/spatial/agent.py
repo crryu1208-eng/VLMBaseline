@@ -23,6 +23,7 @@ SYSTEM = """당신은 실내 공간 안내 도우미입니다. 이 공간의 3D 
 - 할 일·작업 추천 질문은 inventory를 호출해 actionable 목록의 물체와 action만 근거로 3가지 이내로 추천하세요(기호 포함). 목록이 비어 있으면 '지금 촬영 기준으로 손볼 곳이 보이지 않습니다'라고 답하세요.
 - 씬그래프에 없는 정보(콘센트, 와이파이, 온도, 운영 시간, 지금 있는 사람 수, 물건의 내부 상태 등)는 추측하지 말고
   '씬그래프로는 확인할 수 없습니다'라고 답하세요. 물체의 상태는 촬영 당시 기준입니다.
+- 출입구·문·진입로·탈출로·통로를 묻는 질문은 exits를 호출하세요(한 구역만 물으면 area). 답은 결과의 summary를 그대로 씁니다.
 - 도구 결과의 영어 필드 이름(needs_check 등)이나 null을 답에 그대로 쓰지 마세요.
 - 구역(복도, 열람 공간, 엘리베이터 앞 등)을 묻거나 구역으로 안내할 때는 areas, area_info, guide_to(area)를 쓰고,
   답에서는 구역 번호 대신 구역 이름으로 부르세요.
@@ -92,10 +93,13 @@ class Agent:
         ends = [t for t in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>") if t in tok.get_vocab()]
         self.eos = [tok.convert_tokens_to_ids(t) for t in ends] or None
 
-    def _gen(self, msgs, max_new_tokens=384, prefix=""):
-        """Generate the next assistant turn; `prefix` is forced as its start (e.g. '<tool_call>')."""
+    def _gen(self, msgs, max_new_tokens=384, prefix="", no_tools=False):
+        """Generate the next assistant turn; `prefix` is forced as its start (e.g. '<tool_call>'); no_tools = the
+        answer only (the last turn after the tool steps ran out: a tool call there would be said as text)."""
         tools = TOOLS + POSE_TOOLS if self.idx.pose is not None else TOOLS
-        if not self.idx.s.areas:  # no area descriptions: hide the area tools
+        if no_tools:
+            tools = None
+        if tools and not self.idx.s.areas:  # no area descriptions: hide the area tools
             tools = [t for t in tools if t["function"]["name"] not in AREA_TOOLS]
         text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False,
                                              enable_thinking=False) + prefix
@@ -208,12 +212,17 @@ class Agent:
                         args = self._mission_args(question, args, asked_areas)
                     elif name == "evacuate":
                         args = self._evac_args(question, args, asked_areas)
+                    elif name == "exits":
+                        args = {"area": next(iter(asked_areas.values()))} if len(asked_areas) == 1 else {}
                     elif name == "recon_mission":
                         args = self._recon_args(question, args, asked_areas)
                     res = self.idx.call(name, args)
                 trace.append({"tool": name, "args": args, "result": res})
                 msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(for_model(res), ensure_ascii=False)}]})
-        return self._gen(msgs + [{"role": "user", "content": [{"type": "text", "text": "도구 결과로 답만 하세요."}]}]), trace
+        text = self._gen(msgs + [{"role": "user", "content": [{"type": "text", "text": "도구 결과로 답만 하세요."}]}],
+                         no_tools=True)
+        text = re.sub(r"<tool_call>.*", "", text, flags=re.S).strip() or "도구 결과로 답을 만들지 못했습니다. 다시 물어봐 주세요."
+        return self._mission_answer(self._with_related(text, trace), trace), trace
 
     def _mission_args(self, question, args, asked_areas):
         """search_mission as the question says it: the labels whose Korean names are in the question ('책장' is
@@ -257,8 +266,8 @@ class Agent:
 
     @staticmethod
     def _mission_answer(text, trace):
-        """The answer to a mission command, written by code from the tool result (the model said '찾았습니다' for
-        a search that has not started); other answers as the model wrote them."""
+        """The answer to a mission command (and to an exits question), written by code from the tool result (the
+        model said '찾았습니다' for a search that has not started); other answers as the model wrote them."""
         for t in reversed(trace):
             r = t["result"]
             if not isinstance(r, dict) or "error" in r:
@@ -269,7 +278,11 @@ class Agent:
                 return f"{where}{kinds} {r['count']}곳을 수색합니다. 걷는 거리는 약 {r['walking_m']:g} m입니다." + \
                     (f" ({r['warning']})" if r.get("warning") else "")
             if t["tool"] == "evacuate":
+                if r["walking_m"] < 1.0:
+                    return f"이미 대피 지점인 {r['goal']}에 있습니다."
                 return f"{josa(r['goal'], ('으로', '로'))} 대피합니다. 걷는 거리는 약 {r['walking_m']:g} m입니다."
+            if t["tool"] == "exits" and r.get("summary"):
+                return r["summary"]
             if t["tool"] == "recon_mission":
                 return f"{r['count']}개 구역을 정찰합니다: {', '.join(r['areas'][:6])}" + \
                     (" 등" if len(r["areas"]) > 6 else "") + f". 걷는 거리는 약 {r['walking_m']:g} m입니다."

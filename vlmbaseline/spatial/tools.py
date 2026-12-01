@@ -425,6 +425,12 @@ class SpatialIndex:
         self._need_pose()
         return recon_plan(self, areas)
 
+    def exits(self, area=None):
+        """Entrances and passages: exits (door, glass door, elevator, stairs) by area with the state seen when
+        recorded and the areas each joins, open ones, passages between areas, nearest exits from the user."""
+        from vlmbaseline.spatial.exits import overview
+        return overview(self, area)
+
     def areas(self, query=None, k=20):
         """Areas of the floor (name, kind, one sentence); with a query, the best matching areas first."""
         out = []
@@ -521,6 +527,11 @@ TOOLS = [
        area=dict(S, description="area id or name")),
     _t("route", "Walking route from one object to another: length and landmarks passed on the way.",
        start=dict(S, description="start object symbol"), goal=dict(S, description="goal object symbol")),
+    _t("exits", "Entrances, exits and passages of the floor or of one area: doors, glass doors, elevators by area "
+       "with open / closed state and the areas each joins, open doors, passages between areas, and the nearest exits "
+       "from the user. Use for '이 층 진입로와 탈출로 알려줘', '출입구 어디 어디 있어?', '사무실 출입구 알려줘', "
+       "'열린 문 있어?'. Not for evacuating now (= evacuate).",
+       area={"type": "string", "description": "only this area: name in Korean (optional)", "optional": True}),
 ]
 
 POSE_TOOLS = [
