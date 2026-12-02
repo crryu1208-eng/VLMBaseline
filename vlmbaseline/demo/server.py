@@ -4,6 +4,9 @@
     open http://127.0.0.1:8765
 
 --no-model serves the map and runs only the tools (for checking the page without a GPU).
+Several users on one map: each page and each live pipeline names its user (?user= on the page, bridge --user);
+guidance, missions and the live state are per user, and what they share (positions, blocks, checked targets, notes,
+the rally point) is in demo/shared.py, given to every page in one order (GET /api/shared).
 Listens on 127.0.0.1 only: the page shows recorded images of the space.
 """
 from __future__ import annotations
@@ -20,9 +23,10 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from vlmbaseline.demo.eventlog import EventLog, compact_trace, wav_seconds
+from vlmbaseline.demo.shared import Shared
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
-from vlmbaseline.spatial.follow import Follower
+from vlmbaseline.spatial.follow import Follower, josa
 from vlmbaseline.spatial.mission import EvacMission, RallyMission, ReconMission, SearchMission
 from vlmbaseline.spatial.tools import SpatialIndex
 
@@ -39,6 +43,18 @@ LIVE_STALE_S = 3.0  # no live pose for longer than this: the signal is lost
 LIVE_RECENT_S = 120.0  # a live pose this recent means the page's pose comes from the live pipeline
 HOLD_GO = "지금 위치가 정확하지 않아 길 안내는 잠시 멈춥니다. 위치를 다시 맞추면 이어서 안내합니다."
 HOLD_ASK = "지금 위치가 정확하지 않아 위치를 기준으로 한 답과 안내는 잠시 멈춥니다. 위치를 다시 맞춘 뒤 다시 물어봐 주세요."
+ME = "나"  # the user when a page or pipeline does not say
+ENDED = ("done", "cancelled", "no_way")
+TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
+WHERE = re.compile(r"어디|위치")
+GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
+
+
+def user_of(v):
+    v = str(v or "").strip()[:20]
+    return v if v and re.fullmatch(r"[\w가-힣 .-]+", v) else ME
+
+
 POSE_Q = re.compile(r"여기|지금|내\s*위치|가까운|어떻게\s*가|가는\s*길|길\s*알려|안내|데려|대피|재집결|모이|수색|찾아|정찰|"
                     r"출구|탈출|가자|가줘|가 줘|가야|왼쪽|오른쪽|앞에|뒤에|주변|근처")
 
@@ -77,10 +93,11 @@ class Demo:
         if self.listener is not None and STT_HINT:
             from vlmbaseline.demo.stt import scene_hint
             self.stt_hint = {n: scene_hint(i) for n, i in self.idx.items()}
-        self.follow = {}  # scene -> Follower of the last guidance from the user's pose, or a running SearchMission
+        self.follow = {}  # (scene, user) -> Follower of the user's last guidance from the pose, or a running mission
         self.lock = threading.Lock()  # one GPU, one question at a time
-        self.flock = threading.Lock()  # followers (pose updates must not wait for a question)
-        self.live = {}  # scene -> latest pose from the mapping pipeline (live/bridge.py) and announcements
+        self.flock = threading.Lock()  # followers and the shared state (pose updates must not wait for a question)
+        self.live = {}  # (scene, user) -> latest pose from the mapping pipeline (live/bridge.py) and announcements
+        self.shared = {n: Shared(n, export_version(n)) for n in self.idx}  # what the users of a scene share
 
     # ------------------------------------------------------------ map data
     def scene_json(self, name):
@@ -146,11 +163,11 @@ class Demo:
         return [[round(x, 2), round(y, 2)] for x, y in pts]
 
     # ------------------------------------------------------------ ask
-    def pose_hold(self, name, live=False):
+    def pose_hold(self, name, live=False, user=ME):
         """Why the user's pose must not be used now, or None. Only for a pose from the live pipeline (the page's
         live switch is on, or a live pose came lately): lost (no pose for LIVE_STALE_S), searching (not on the
         map), or uncertain (live/posecore.py: jump / lost / far). A pose set on the page by hand is used as is."""
-        lv = self.live.get(name)
+        lv = self.live.get((name, user))
         if not lv or "t" not in lv:
             return "lost" if live else None
         age = time.time() - lv["t"]
@@ -164,17 +181,23 @@ class Demo:
             return lv.get("why") or "jump"
         return None
 
-    def ask(self, name, q, pose, history=None, live=False):
+    def ask(self, name, q, pose, history=None, live=False, user=ME):
         idx = self.idx[name]
         t = time.perf_counter()
-        m = self.follow.get(name)
-        held = self.pose_hold(name, live) if pose is not None or live else None
+        k = (name, user)
+        m = self.follow.get(k)
+        held = self.pose_hold(name, live, user) if pose is not None or live else None
         if held:
             pose = None  # no answer, start, reroute or arrival from a position that may be wrong
+        elif pose is not None:
+            with self.flock:
+                self._seen(name, user, pose)
         if isinstance(m, (SearchMission, EvacMission, ReconMission)) and not m.arrived:
             nb = len(getattr(m, "blocks", []))
             with self.flock:  # 찾음 / 없음 / 다음 / 그만 / 몇 개 남았어: answered by the mission, no model
                 st = m.control(q, pose)  # without a pose: the last trusted one (the block is still taken)
+                if st is not None:
+                    self._sync(name, user, m)
             if st is not None and held and st.get("say") and \
                     st.get("mission", {}).get("state") not in ("done", "cancelled", "no_way"):
                 # the mission took the words (a block, a find), but the directions from here are not said
@@ -182,14 +205,21 @@ class Demo:
                     st["answer"].split(". ")[0].rstrip(".")
                 st = dict(st, answer=f"{first}. {HOLD_GO}", say=[f"{first}. {HOLD_GO}"])
             if st is not None:
-                self._mission_said(name, st, pose)
-                self.ev("mission_control", scene=name, q=q, answer=st["answer"], pose=pose, mission=st["mission"],
-                        held=held, sec=round(time.perf_counter() - t, 1))
+                self._mission_said(name, st, pose, user)
+                self.ev("mission_control", scene=name, user=user, q=q, answer=st["answer"], pose=pose,
+                        mission=st["mission"], held=held, sec=round(time.perf_counter() - t, 1))
                 return {"answer": st["answer"], "trace": [], "route": None, "cited": [], "warning": None,
                         "goal_area": None, "sec": round(time.perf_counter() - t, 1), "pose_held": held,
                         "follow": {"goal": st.get("goal"), "route": st.get("route"),
                                    "remaining_m": st.get("remaining_m"), "mission": st["mission"],
                                    "say": st.get("say", [])}}
+        team = self._team(name, user, q, pose, held)  # '다들 어디 있어?', 'B 어디야?', 'B한테 가자': by code
+        if team is not None:
+            self.ev("ask", scene=name, user=user, q=q, pose=pose, answer=team["answer"], tools=[], team=True,
+                    follow=team["follow"] and team["follow"]["goal"], held=held, sec=round(time.perf_counter() - t, 1))
+            return {"trace": [], "route": team["follow"] and team["follow"]["route"], "cited": [], "warning": None,
+                    "goal_area": None, "pose_held": held, "sec": round(time.perf_counter() - t, 1), **team}
+        rally0 = getattr(idx, "rally_at", None)
         with self.lock:
             if held and POSE_Q.search(q):  # needs the position: said by code, no model (it would guess without one)
                 ans, trace = HOLD_ASK, []
@@ -210,16 +240,20 @@ class Demo:
         warn = next((tr["result"]["warning"] for tr in trace
                      if isinstance(tr.get("result"), dict) and tr["result"].get("warning")), None)
         if held and POSE_Q.search(q):
-            self.ev("pose_held", scene=name, q=q, why=held)
+            self.ev("pose_held", scene=name, user=user, q=q, why=held)
+        if getattr(idx, "rally_at", None) != rally0:
+            with self.flock:
+                self._rally_changed(name, user)
         cited = [x for x in dict.fromkeys(re.findall(r"O\d+", ans)) if x in idx.obj]
-        follow = self._start_follow(name, trace, pose)  # no pose (held): no guidance starts
-        self.ev("ask", scene=name, q=q, pose=pose, history=len(history or []), answer=ans, tools=compact_trace(trace),
-                follow=follow and follow["goal"], held=held, sec=round(time.perf_counter() - t, 1))
+        follow = self._start_follow(name, trace, pose, user)  # no pose (held): no guidance starts
+        self.ev("ask", scene=name, user=user, q=q, pose=pose, history=len(history or []), answer=ans,
+                tools=compact_trace(trace), follow=follow and follow["goal"], held=held,
+                sec=round(time.perf_counter() - t, 1))
         return {"answer": ans, "trace": trace, "route": route, "cited": cited, "warning": warn, "goal_area": goal_area,
                 "follow": follow, "pose_held": held, "sec": round(time.perf_counter() - t, 1)}
 
     # ------------------------------------------------------------ guidance while walking
-    def _start_follow(self, name, trace, pose):
+    def _start_follow(self, name, trace, pose, user=ME):
         """After guidance from the user's pose, keep a Follower so pose updates get announcements. Any other answer
         (a question asked while walking, '그 옆에 뭐가 있어?') leaves the current guidance running."""
         if pose is None:
@@ -229,14 +263,17 @@ class Demo:
             if tr["tool"] not in ("guide_me", "search_mission", "evacuate", "recon_mission", "rally") or \
                     not isinstance(r, dict) or "error" in r or (tr["tool"] == "rally" and r.get("mission") != "rally"):
                 continue
+            sh = self.shared[name]
             if tr["tool"] == "search_mission":
-                f = SearchMission(self.idx[name], tr["args"].get("labels", ""), tr["args"].get("area"))
+                f = SearchMission(self.idx[name], tr["args"].get("labels", ""), tr["args"].get("area"),
+                                  skip=sh.skip_obj(user))
             elif tr["tool"] == "evacuate":
-                f = EvacMission(self.idx[name], tr["args"].get("goal"))
+                f = EvacMission(self.idx[name], tr["args"].get("goal"), blocks=sh.blocks)
             elif tr["tool"] == "rally":
-                f = RallyMission(self.idx[name])
+                f = RallyMission(self.idx[name], blocks=sh.blocks)
             elif tr["tool"] == "recon_mission":
-                f = ReconMission(self.idx[name], tr["args"].get("areas"))
+                f = ReconMission(self.idx[name], tr["args"].get("areas"), skip=sh.skip_area(user),
+                                 notes_of=sh.notes_of(user))
             elif isinstance(r.get("goal"), dict) and r["goal"].get("symbol"):
                 f = Follower(self.idx[name], goal=r["goal"]["symbol"])
             elif isinstance(r.get("goal_area"), dict):
@@ -244,39 +281,203 @@ class Demo:
             else:
                 continue
             with self.flock:
+                old = self.follow.get((name, user))
                 st = f.start(pose)
-                self.follow[name] = f
-            lv = self.live.get(name)
+                self.follow[(name, user)] = f
+                if old is not None and old is not f:
+                    self._sync(name, user, old, replaced=True)
+                self._sync(name, user, f)
+            lv = self.live.get((name, user))
             if lv is not None:
                 lv["state"] = None  # the page shows the new guidance from the answer, not the last one's state
-            self.ev("follow_start", scene=name, goal=f.name, remaining_m=st["remaining_m"], pose=pose,
+            self.ev("follow_start", scene=name, user=user, goal=f.name, remaining_m=st["remaining_m"], pose=pose,
                     mission=st.get("mission"))
             if "mission" in st:  # the plan sentence and the first leg are said by the mission, not by the answer
-                self._mission_said(name, st, pose)
+                self._mission_said(name, st, pose, user)
             return {"goal": f.name, "route": st["route"], "remaining_m": st["remaining_m"], "mission": st.get("mission"),
                     **({"say": st["say"]} if "mission" in st else {})}
         return None
 
-    def _mission_said(self, name, st, pose):
+    def _mission_said(self, name, st, pose, user=ME):
         """Queue the mission's sentences like guidance announcements (the page speaks the live queue)."""
-        lv = self.live.setdefault(name, {"seq": 0, "say": []})
-        self._say(lv, st.get("say", []), "mission", name)
-        if st.get("mission", {}).get("state") in ("done", "cancelled", "no_way"):
-            self.ev("mission_end", scene=name, mission=st["mission"], pose=pose)
+        lv = self.live.setdefault((name, user), {"seq": 0, "say": []})
+        self._say(lv, st.get("say", []), "mission", name, user)
+        if st.get("mission", {}).get("state") in ENDED:
+            self.ev("mission_end", scene=name, user=user, mission=st["mission"], pose=pose)
         lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route", "mission")}
 
-    def stop_follow(self, name):
-        if self.follow.pop(name, None) is not None:
-            self.ev("follow_stop", scene=name)
-        if name in self.live:
-            self.live[name]["state"] = None
+    def stop_follow(self, name, user=ME):
+        with self.flock:
+            f = self.follow.pop((name, user), None)
+            if f is not None:
+                self._sync(name, user, f, replaced=True)
+        if f is not None:
+            self.ev("follow_stop", scene=name, user=user)
+        if (name, user) in self.live:
+            self.live[(name, user)]["state"] = None
 
-    def follow_update(self, name, pose):
-        f = self.follow.get(name)
+    def follow_update(self, name, pose, user=ME):
+        f = self.follow.get((name, user))
         if f is None:
             return {"error": "길 안내를 먼저 받아야 합니다"}
         with self.flock:
-            return f.update(pose)
+            self._seen(name, user, pose)
+            st = f.update(pose)
+            self._sync(name, user, f)
+            return st
+
+    # ------------------------------------------------------------ shared between the users (demo/shared.py)
+    def _seen(self, name, user, pose, state="ok"):
+        """A trusted pose of the user: kept for the others ('B 어디 있어?', the map); an event when the area changes."""
+        sh, idx = self.shared[name], self.idx[name]
+        aid = idx.area_of.get(idx._pose_place(pose))
+        u = sh.users.get(user)
+        f = self.follow.get((name, user))
+        rec = {"pose": [round(float(v), 2) for v in pose[:3]], "t": round(time.time(), 2), "state": state,
+               "area": aid, "area_name": self._area_name(idx, aid),
+               "mission": getattr(f, "name", None) if f is not None and not f.arrived else None}
+        sh.users[user] = rec
+        if u is None or u.get("area") != aid:
+            sh.add("user", user, area=aid, area_name=rec["area_name"], pose=rec["pose"])
+
+    @staticmethod
+    def _area_name(idx, aid):
+        return (idx.s.areas.get(aid) or {}).get("이름") or (f"구역 {aid}" if aid is not None else None)
+
+    def _sync(self, name, user, m, replaced=False):
+        """What the user's mission did since the last call, into the shared state; the others' missions take it.
+        Call under self.flock."""
+        sh = self.shared[name]
+        kind = {SearchMission: "search", ReconMission: "recon", RallyMission: "rally", EvacMission: "evacuate"}.get(
+            type(m))
+        if kind is None:  # plain guidance: nothing to share but the position
+            return
+        c = m.__dict__.setdefault("_synced", {"results": 0, "blocks": 0, "notes": {}, "started": False, "ended": False})
+        if not c["started"]:
+            c["started"] = True
+            sh.add("mission", user, mission=kind, name=getattr(m, "name", None), state="started")
+        res = getattr(m, "results", [])
+        for r in res[c["results"]:]:
+            if kind == "search" and r["result"] in ("found", "not_found"):
+                sh.checked[r["symbol"]] = {"result": r["result"], "by": user, "t": round(time.time(), 2)}
+                sh.add("checked", user, symbol=r["symbol"], name=r["name"], result=r["result"])
+            if kind == "recon" and r["result"] in ("ok", "note"):
+                self._notes(sh, user, r["area"], r["notes"], c)
+                sh.areas_done[r["area"]] = {"result": r["result"], "by": user, "t": round(time.time(), 2)}
+                sh.add("area", user, area=r["area"], name=r["name"], result=r["result"])
+        c["results"] = len(res)
+        if kind == "recon" and not m.arrived and m.state == "confirm":
+            self._notes(sh, user, m.order[m.i], m.cur_notes, c)
+        own = [b for b in getattr(m, "blocks", []) if not b.get("by")]
+        for b in own[c["blocks"]:]:
+            blk = {"xy": b["xy"], "places": b["places"], "by": user, "t": round(time.time(), 2)}
+            sh.blocks.append(blk)
+            sh.add("block", user, xy=b["xy"], places=len(b["places"]),
+                   area_name=self._area_name(self.idx[name], self.idx[name].area_of.get(
+                       self.idx[name]._pose_place((*b["xy"], 0.0)))))
+            for (n2, u2), f2 in list(self.follow.items()):  # the others' evacuations / rallies take it now
+                if n2 == name and u2 != user and isinstance(f2, EvacMission) and not f2.arrived:
+                    st = f2.add_block(blk)
+                    if st is not None:
+                        self._mission_said(name, st, None, u2)
+        c["blocks"] = len(own)
+        cur = None
+        if not m.arrived and not replaced:
+            if kind == "search" and m.state in ("going", "confirm"):
+                cur = ("obj", m.order[m.i].symbol)
+            elif kind == "recon" and m.state in ("going", "confirm"):
+                cur = ("area", m.order[m.i])
+        if cur is None:
+            sh.targets.pop(user, None)
+        else:
+            sh.targets[user] = cur
+        if (m.arrived or replaced) and not c["ended"]:
+            c["ended"] = True
+            sh.add("mission", user, mission=kind, name=getattr(m, "name", None),
+                   state=m.state if m.arrived else "stopped")
+
+    @staticmethod
+    def _notes(sh, user, aid, notes, c):
+        n0 = c["notes"].get(aid, 0)
+        for text in notes[n0:]:
+            sh.notes.setdefault(aid, []).append({"text": text, "by": user, "t": round(time.time(), 2)})
+            sh.add("note", user, area=aid, text=text)
+        c["notes"][aid] = max(n0, len(notes))
+
+    def _rally_changed(self, name, user):
+        """The rally point was set by this user: shared, said to the others, their rally guidance re-planned."""
+        idx, sh = self.idx[name], self.shared[name]
+        g = idx.rally_at
+        sh.rally = {"name": g["name"], "by": user, "t": round(time.time(), 2)}
+        sh.add("rally", user, name=g["name"])
+        users = set(sh.users) | {u for (n, u) in list(self.live) + list(self.follow) if n == name}
+        for u2 in sorted(users - {user}):
+            n2 = name
+            lv = self.live.setdefault((name, u2), {"seq": 0, "say": []})
+            f2 = self.follow.get((n2, u2))
+            if isinstance(f2, RallyMission) and not f2.arrived and f2.goal and f2.goal["name"] != g["name"]:
+                f2.goals, f2.dropped = f2._goals(), []
+                st = f2._replan(f2.last, f"{user}님이 재집결 지점을 {josa(g['name'], ('으로', '로'))} 바꿨습니다.")
+                self._mission_said(name, st, None, u2)
+            else:
+                self._say(lv, [f"{user}님이 재집결 지점을 {josa(g['name'], ('으로', '로'))} 정했습니다."], "shared", name, u2)
+
+    def _team(self, name, user, q, pose, held):
+        """Questions about the other users, answered by code from the shared positions; None when it is not one."""
+        sh, idx = self.shared[name], self.idx[name]
+        others = [u for u in sh.users if u != user]
+        named = [u for u in others if u != ME and u in q]  # '나' is in too many sentences to be a name
+        if not (TEAM_ALL.search(q) or (named and (WHERE.search(q) or GO_TO.search(q)))):
+            return None
+        if not others:
+            return {"answer": "지금 이 지도에서 위치를 알려 온 다른 사용자가 없습니다.", "follow": None}
+        if named and GO_TO.search(q):
+            u = named[0]
+            v = sh.users[u]
+            if pose is None:
+                return {"answer": HOLD_ASK if held else "내 위치를 몰라 안내할 수 없습니다. 지도에서 위치를 정해 주세요.",
+                        "follow": None}
+            if v["area"] is None:
+                return {"answer": f"{u}님의 위치가 구역 밖이라 안내할 수 없습니다.", "follow": None}
+            if idx.area_of.get(idx._pose_place(pose)) == v["area"]:
+                return {"answer": f"{u}님과 같은 {v['area_name']}에 있습니다.", "follow": None}
+            f = Follower(idx, area=v["area"])
+            with self.flock:
+                old = self.follow.get((name, user))
+                st = f.start(pose)
+                self.follow[(name, user)] = f
+                if old is not None and old is not f:
+                    self._sync(name, user, old, replaced=True)
+            age = time.time() - v["t"]
+            ans = f"{u}님이 있는 {josa(v['area_name'], ('으로', '로'))} 안내합니다. 걷는 거리는 약 {round(st['remaining_m']):g} m입니다."
+            if age > 30:
+                ans += f" {u}님의 위치는 {self._ago(age)} 것입니다."
+            self.ev("follow_start", scene=name, user=user, goal=f.name, remaining_m=st["remaining_m"], pose=pose,
+                    to_user=u)
+            return {"answer": ans, "follow": {"goal": f.name, "route": st["route"], "remaining_m": st["remaining_m"],
+                                              "mission": None}}
+        lines = [self._where(idx, u, sh.users[u], pose) for u in (named or others)]
+        return {"answer": " ".join(lines), "follow": None}
+
+    @staticmethod
+    def _ago(age):
+        return f"{int(age)}초 전" if age < 120 else f"{int(age // 60)}분 전"
+
+    def _where(self, idx, u, v, pose):
+        age = time.time() - v["t"]
+        where = v["area_name"] or "구역 밖"
+        txt = f"{u}님은 {where}에 있습니다"
+        if pose is not None and v["area"] is not None:
+            d, _ = idx._dijkstra(idx._pose_place(pose))
+            w = d.get(idx._pose_place(v["pose"]))
+            if w is not None:
+                txt += f"(여기서 걸어서 약 {max(1, round(w)):g} m)"
+        txt += "."
+        if v.get("mission"):
+            txt += f" {v['mission']} 중입니다."
+        if age > 10:
+            txt += f" {self._ago(age)} 위치입니다."
+        return txt
 
     # ------------------------------------------------------------ live pose (mapping pipeline)
     def ev(self, kind, **kw):
@@ -286,70 +487,77 @@ class Demo:
             except OSError as e:  # a full disk must not stop the guidance
                 print("log:", e, flush=True)
 
-    def _say(self, lv, texts, why=None, scene=None):
+    def _say(self, lv, texts, why=None, scene=None, user=ME):
         for t in texts:
-            self.ev("say", scene=scene, text=t, why=why)
+            self.ev("say", scene=scene, user=user, text=t, why=why)
             lv["seq"] += 1
             lv["say"].append([lv["seq"], t])
         del lv["say"][:-50]
 
     def live_post(self, rec):
         """A pose from live/bridge.py: keep it; with an active guidance, update it and queue the announcements."""
-        name = rec["scene"]
-        lv = self.live.setdefault(name, {"seq": 0, "say": []})
+        name, user = rec["scene"], user_of(rec.get("user"))
+        lv = self.live.setdefault((name, user), {"seq": 0, "say": []})
         unc = bool(rec.get("uncertain"))
         now = time.time()
         state = "ok" if rec.get("localized") and not unc else f"uncertain:{rec.get('why')}" if unc else "searching"
         gap = now - lv["t"] if "t" in lv else 0
         if state != lv.get("logstate") or gap > 3:
             lv["logstate"] = state
-            self.ev("live", scene=name, state=state, pose=rec.get("pose"), since_loc_s=rec.get("since_loc_s"),
-                    gap_s=round(gap, 1) if gap > 3 else None)
+            self.ev("live", scene=name, user=user, state=state, pose=rec.get("pose"),
+                    since_loc_s=rec.get("since_loc_s"), gap_s=round(gap, 1) if gap > 3 else None)
         lv.update(t=now, localized=bool(rec.get("localized")), since_loc_s=rec.get("since_loc_s"), uncertain=unc,
                   why=rec.get("why"))
         if not rec.get("localized") or not rec.get("pose"):
             return {"ok": True, "follow": None}
         lv["pose"] = [float(v) for v in rec["pose"]]
         st = None
-        f = self.follow.get(name)
+        if not unc:
+            with self.flock:
+                self._seen(name, user, lv["pose"])
+        f = self.follow.get((name, user))
         if f is not None and not f.arrived and unc:
             # the pose may be wrong (live/posecore.py): no turn, reroute or arrival from it; say so once
             if not lv.get("held"):
                 lv["held"] = True
-                self._say(lv, [HOLD_SAY.get(rec.get("why"), HOLD_SAY["jump"])], "hold", name)
+                self._say(lv, [HOLD_SAY.get(rec.get("why"), HOLD_SAY["jump"])], "hold", name, user)
             return {"ok": True, "follow": None, "held": True}
         if lv.get("held") and f is not None and not f.arrived:
-            self._say(lv, ["위치를 다시 맞췄습니다. 안내를 이어 갑니다."], "resume", name)
+            self._say(lv, ["위치를 다시 맞췄습니다. 안내를 이어 갑니다."], "resume", name, user)
         lv["held"] = False
         if f is not None and not f.arrived:
-            st = self.follow_update(name, tuple(lv["pose"]))
-            self._say(lv, st.get("say", []), "follow", name)
+            st = self.follow_update(name, tuple(lv["pose"]), user)
+            self._say(lv, st.get("say", []), "follow", name, user)
             if st.get("arrived"):
-                self.ev("arrived", scene=name, goal=f.name, pose=lv["pose"])
-            if st.get("mission", {}).get("state") in ("done", "cancelled", "no_way"):
-                self.ev("mission_end", scene=name, mission=st["mission"], pose=lv["pose"])
+                self.ev("arrived", scene=name, user=user, goal=f.name, pose=lv["pose"])
+            if st.get("mission", {}).get("state") in ENDED:
+                self.ev("mission_end", scene=name, user=user, mission=st["mission"], pose=lv["pose"])
             lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route", "mission")}
         return {"ok": True, "follow": st}
 
-    def mark(self, name, label):
+    def mark(self, name, label, user=ME):
         """The walker stands on a floor mark (tape) and presses the page's button: keep the live pose there, so the
         report can compare visits of the same mark (live/walk_report.py)."""
-        lv = self.live.get(name) or {}
+        lv = self.live.get((name, user)) or {}
         age = round(time.time() - lv["t"], 1) if "t" in lv else None
         state = None if age is None else "lost" if age > LIVE_STALE_S else \
             "searching" if not lv.get("localized") else f"uncertain:{lv.get('why')}" if lv.get("uncertain") else "ok"
         rec = {"label": label, "pose": lv.get("pose"), "state": state, "age_s": age}
-        self.ev("mark", scene=name, **rec)
+        self.ev("mark", scene=name, user=user, **rec)
         return rec
 
-    def live_get(self, name, after=0):
-        lv = self.live.get(name)
+    def live_get(self, name, after=0, user=ME):
+        lv = self.live.get((name, user))
         if lv is None:
             return {"live": False}
         return {"live": True, "age_s": round(time.time() - lv["t"], 1), "localized": lv.get("localized"),
                 "uncertain": lv.get("uncertain", False), "why": lv.get("why"),
                 "since_loc_s": lv.get("since_loc_s"), "pose": lv.get("pose"), "state": lv.get("state"),
                 "say": [x for x in lv["say"] if x[0] > after], "seq": lv["seq"]}
+
+    def shared_get(self, name, after=0):
+        with self.flock:
+            return self.shared[name].since(after)
 
     @staticmethod
     def _tools_only(idx, q):
@@ -390,7 +598,9 @@ def make_handler(demo: Demo):
             if u.path == "/api/scene" and qs.get("name") in demo.idx:
                 return self._send(200, demo.scene_json(qs["name"]))
             if u.path == "/api/live" and qs.get("scene") in demo.idx:
-                return self._send(200, demo.live_get(qs["scene"], int(qs.get("after", 0) or 0)))
+                return self._send(200, demo.live_get(qs["scene"], int(qs.get("after", 0) or 0), user_of(qs.get("user"))))
+            if u.path == "/api/shared" and qs.get("scene") in demo.idx:
+                return self._send(200, demo.shared_get(qs["scene"], int(qs.get("after", 0) or 0)))
             if u.path == "/api/view" and qs.get("name") in demo.idx and re.fullmatch(r"O\d+", qs.get("sym", "")):
                 f = demo.aug / qs["name"] / "views" / f"{qs['sym']}.jpg"
                 if f.exists():
@@ -428,13 +638,16 @@ def make_handler(demo: Demo):
                 n = int(self.headers.get("Content-Length", 0))
                 req = json.loads(self.rfile.read(min(n, 4000)) or b"{}")
                 if req.get("kind") == "page_say" and req.get("scene") in demo.idx:
-                    demo.ev("page_say", scene=req["scene"], text=str(req.get("text", ""))[:300])
+                    demo.ev("page_say", scene=req["scene"], user=user_of(req.get("user")),
+                            text=str(req.get("text", ""))[:300])
                 if req.get("kind") == "mark" and req.get("scene") in demo.idx:
-                    return self._send(200, demo.mark(req["scene"], str(req.get("label", ""))[:40]))
+                    return self._send(200, demo.mark(req["scene"], str(req.get("label", ""))[:40],
+                                                     user_of(req.get("user"))))
                 return self._send(200, {"ok": True})
             if path == "/api/follow_stop":
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-                demo.stop_follow(req.get("scene"))
+                if req.get("scene") in demo.idx:
+                    demo.stop_follow(req["scene"], user_of(req.get("user")))
                 return self._send(200, {"ok": True})
             if path == "/api/follow":
                 try:
@@ -442,9 +655,10 @@ def make_handler(demo: Demo):
                     if req.get("scene") not in demo.idx:
                         return self._send(400, {"error": "scene"})
                     pose = tuple(float(v) for v in req["pose"])
-                    st = demo.follow_update(req["scene"], pose)
+                    user = user_of(req.get("user"))
+                    st = demo.follow_update(req["scene"], pose, user)
                     for t in st.get("say", []):
-                        demo.ev("say", scene=req["scene"], text=t, why="follow_map", pose=pose)
+                        demo.ev("say", scene=req["scene"], user=user, text=t, why="follow_map", pose=pose)
                     return self._send(200, st)
                 except Exception as e:
                     return self._send(500, {"error": f"{type(e).__name__}: {e}"})
@@ -459,12 +673,19 @@ def make_handler(demo: Demo):
                 pose = tuple(float(v) for v in pose) if pose else None
                 hist = [{"q": str(h.get("q", ""))[:300], "a": str(h.get("a", ""))[:1500]}
                         for h in (req.get("history") or [])[-3:] if isinstance(h, dict)]
-                self._send(200, demo.ask(name, q, pose, hist, live=bool(req.get("live"))))
+                self._send(200, demo.ask(name, q, pose, hist, live=bool(req.get("live")), user=user_of(req.get("user"))))
             except Exception as e:  # report to the page instead of dropping the connection
                 demo.ev("ask_error", q=locals().get("q"), error=f"{type(e).__name__}: {e}")
                 self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
     return H
+
+
+def export_version(name):
+    """The export a scene was loaded from, as a version string (folder and the time of dsg.json)."""
+    d = (Path("data") / name).resolve()
+    f = d / "hydra" / "backend" / "dsg.json"
+    return f"{d.name}@{int(f.stat().st_mtime)}" if f.exists() else d.name
 
 
 def _np(o):

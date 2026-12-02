@@ -38,6 +38,12 @@ whose state needs an action); the user adds what differs ('특이사항 ...') or
 
 A blocked passage: the places within block_r m (walking) of the route point ahead_m in front of the user are
 closed; routes and the choice of goal then use the graph without them, for the rest of the mission.
+Several users on one map (demo server, demo/shared.py): a mission can take what the others did. SearchMission and
+ReconMission get skip(symbol or area) -> {'why': 'checked' | 'taken', 'by': user} or None: objects / areas the
+others already checked are left out at the start and skipped on the way, and ones another user is heading to now go
+last at the start and are skipped when reached in the order while still taken. EvacMission / RallyMission start with
+the blocks the others reported (blocks=[{'xy', 'places', 'by'}]) and take new ones while running (add_block): the
+route is re-planned only when it passed the block. ReconMission says the others' notes on arrival (notes_of(area)).
 Everything is code; no model call inside.
 """
 from __future__ import annotations
@@ -68,7 +74,9 @@ LEFT = re.compile(r"얼마나\s*남|몇\s*(m|미터)\s*남|남은\s*거리|어�
 EXIT_LABELS = ("elevator", "glass door", "stairs", "staircase", "exit sign", "emergency exit")
 EXIT_AREA = re.compile(r"출입구|로비|계단|엘리베이터|비상구|현관")
 EXIT_NAME = re.compile(r"엘리베이터|승강기|문|계단|출구|비상구|현관")  # an exit object's VLM name, when it has one
-RESULT_KO = {"found": "찾음", "not_found": "없음", "skipped": "건너뜀", "unconfirmed": "확인 안 함"}
+RESULT_KO = {"found": "찾음", "not_found": "없음", "skipped": "건너뜀", "unconfirmed": "확인 안 함",
+             "by_other": "다른 사용자가 확인"}
+from vlmbaseline.spatial.follow import _seg_near  # noqa: E402
 
 
 def _norm(text):
@@ -165,8 +173,9 @@ def plan(idx, labels, area=None, pose=None, max_targets=20):
 
 
 class SearchMission:
-    def __init__(self, idx, labels, area=None, leave_m=4.0, max_targets=20, **follow_kw):
+    def __init__(self, idx, labels, area=None, leave_m=4.0, max_targets=20, skip=None, **follow_kw):
         self.idx, self.area, self.leave_m, self.max_targets = idx, area, leave_m, max_targets
+        self.skip = skip or (lambda sym: None)
         self.labels = split_labels(labels)
         self.follow_kw = follow_kw
         self.arrived = False  # the whole mission is over (Follower interface)
@@ -179,17 +188,32 @@ class SearchMission:
     def start(self, pose):
         objs, aid = targets_of(self.idx, self.labels, self.area)
         self.src_place = self.idx._pose_place(pose)
-        self.order, self.plan_m, self.greedy_m = order_targets(self.idx, self.src_place, objs)
+        why = {o.symbol: (self.skip(o.symbol) or {}).get("why") for o in objs}
+        done = [o for o in objs if why[o.symbol] == "checked"]  # checked by another user
+        free = [o for o in objs if why[o.symbol] is None]
+        taken = [o for o in objs if why[o.symbol] == "taken"]  # another user is heading there: last
+        self.order, self.plan_m, self.greedy_m = order_targets(self.idx, self.src_place, free)
+        if taken:
+            end = self.order[-1].place if self.order else self.src_place
+            self.order += order_targets(self.idx, end, taken)[0]
         self.order = self.order[:self.max_targets]
-        if not self.order:
-            raise ValueError("수색할 물체가 없습니다")
         self.t0 = time.time()
+        self.i = 0
+        self.last = tuple(pose)
+        if not self.order:
+            if not done:
+                raise ValueError("수색할 물체가 없습니다")
+            self.name = "수색"
+            self.arrived, self.state, self.f = True, "done", None
+            txt = f"찾을 {len(done)}곳은 다른 사용자가 이미 모두 확인했습니다."
+            return self._state({"say": [txt], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                                "goal": self.name, "progress_m": 0.0}, started=True)
         kinds = "·".join(dict.fromkeys(ko_name(None, o.label) for o in self.order))
         where = f"{self.idx.s.areas[aid].get('이름') or f'구역 {aid}'}에서 " if aid is not None else ""
         self.name = f"{kinds} 수색 {len(self.order)}곳"
-        self.i = 0
-        self.last = tuple(pose)
         head = f"{where}{kinds} {len(self.order)}곳을 수색합니다. 걷는 거리는 약 {nav_half(self.plan_m):g} m입니다."
+        if done:
+            head += f" 다른 사용자가 이미 확인한 {len(done)}곳은 뺐습니다."
         return self._go(pose, head, started=True)
 
     def _go(self, pose, head="", started=False):
@@ -218,14 +242,24 @@ class SearchMission:
         return self._state({"say": [txt], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
                             "goal": self.name, "progress_m": 0.0})
 
-    def _record(self, result):
+    def _record(self, result, by=None):
         o = self.order[self.i]
         self.results.append({"symbol": o.symbol, "label": o.label,
                              "name": f"{ko_name((o.vlm or {}).get('이름'), o.label)}({o.symbol})", "result": result,
-                             "t_s": round(time.time() - self.t0, 1)})
+                             "t_s": round(time.time() - self.t0, 1), **({"by": by} if by else {})})
 
     def _next(self, pose, say_first):
         self.i += 1
+        others = []
+        while self.i < len(self.order):  # checked by another user meanwhile, or another user is going there now
+            sk = self.skip(self.order[self.i].symbol)
+            if not sk:
+                break
+            self._record("by_other", sk.get("by"))
+            others.append(self._cur())
+            self.i += 1
+        if others:
+            say_first = f"{say_first} {len(others)}곳은 다른 사용자가 맡아 건너뜁니다.".strip()
         if self.i >= len(self.order):
             st = self._finish(pose)
             st["say"] = [" ".join([say_first, st["say"][0]]).strip()]
@@ -416,8 +450,9 @@ def evac_plan(idx, goal=None, pose=None):
 class EvacMission:
     KIND, WORD, START, OTHER = "evacuate", "대피", "가장 가까운 대피 지점으로 안내합니다.", True
 
-    def __init__(self, idx, goal=None, ahead_m=1.5, block_r=1.5, keep_m=0.9, **follow_kw):
+    def __init__(self, idx, goal=None, ahead_m=1.5, block_r=1.5, keep_m=0.9, blocks=None, **follow_kw):
         self.idx, self.goal_arg, self.ahead_m, self.block_r, self.keep_m = idx, goal, ahead_m, block_r, keep_m
+        self.shared_blocks = list(blocks or [])  # reported by other users before this mission
         self.view = Closed(idx)
         self.follow_kw = follow_kw
         self.arrived = False
@@ -437,6 +472,8 @@ class EvacMission:
         self.t0 = time.time()
         self.last = tuple(pose)
         self.name = self.WORD
+        for b in self.shared_blocks:
+            self._take_block(b, pose)
         st = self._plan(pose)
         if st is None:
             raise ValueError("갈 수 있는 대피 지점이 없습니다")
@@ -497,6 +534,29 @@ class EvacMission:
         self.view.closed |= shut
         self.blocks.append({"xy": [round(float(p[0]), 2), round(float(p[1]), 2)], "places": sorted(shut),
                             "t_s": round(time.time() - self.t0, 1)})
+
+    def _take_block(self, b, pose):
+        """A block another user reported: its places closed (not the one this user stands on)."""
+        me = self.idx._pose_place(pose) if pose is not None else None
+        shut = set(b.get("places", ())) - {me}
+        self.view.closed |= shut
+        self.blocks.append({"xy": list(b["xy"]), "places": sorted(shut), "by": b.get("by"),
+                            "t_s": round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0})
+
+    def add_block(self, b, pose=None):
+        """A block reported by another user while this mission runs: taken; re-planned (with the sentence) only when
+        the route ahead passes within block_r of it or through its places, else None."""
+        if self.arrived or self.f is None:
+            return None
+        pose = tuple(pose) if pose else self.last
+        self._take_block(b, pose)
+        f = self.f
+        k0 = int(np.clip(np.searchsorted(f.cum, f.s) - 1, 0, len(f.seg_len) - 1))
+        near = any(_seg_near(f.line[k], f.line[k + 1], b["xy"], self.block_r) for k in range(k0, len(f.seg_len)))
+        if not near:
+            return None
+        who = f"{b['by']}님이 알린 " if b.get("by") else "다른 사용자가 알린 "
+        return self._replan(pose, f"{who}막힌 곳을 피해 다시 안내합니다.")
 
     def _replan(self, pose, head):
         old, old_left = self.goal, self.f.total - self.f.s if self.f else 0.0
@@ -667,10 +727,13 @@ def recon_plan(idx, areas=None, pose=None):
 
 
 class ReconMission:
-    RESULT_KO = {"ok": "이상 없음", "note": "특이사항", "skipped": "건너뜀", "unconfirmed": "확인 안 함"}
+    RESULT_KO = {"ok": "이상 없음", "note": "특이사항", "skipped": "건너뜀", "unconfirmed": "확인 안 함",
+                 "by_other": "다른 사용자가 확인"}
 
-    def __init__(self, idx, areas=None, leave_m=6.0, **follow_kw):
+    def __init__(self, idx, areas=None, leave_m=6.0, skip=None, notes_of=None, **follow_kw):
         self.idx, self.areas_arg, self.leave_m, self.follow_kw = idx, areas, leave_m, follow_kw
+        self.skip = skip or (lambda aid: None)
+        self.notes_of = notes_of or (lambda aid: [])  # the other users' notes on an area: ['B: 문이 잠겨 있음']
         self.arrived, self.state, self.reroutes = False, "planning", 0
         self.results, self.notes = [], []
         self.walked_m, self.last, self.f = 0.0, None, None
@@ -678,13 +741,27 @@ class ReconMission:
     def start(self, pose):
         aids = recon_areas(self.idx, self.areas_arg)
         self.src_place = self.idx._pose_place(pose)
-        self.order, self.plan_m, self.greedy_m = order_areas(self.idx, self.src_place, aids)
-        if not self.order:
-            raise ValueError("정찰할 구역이 없습니다")
+        why = {a: (self.skip(a) or {}).get("why") for a in aids}
+        done = [a for a in aids if why[a] == "checked"]
+        self.order, self.plan_m, self.greedy_m = order_areas(self.idx, self.src_place,
+                                                             [a for a in aids if why[a] is None])
+        taken = [a for a in aids if why[a] == "taken"]
+        if taken:  # another user is going there now: last
+            self.order += order_areas(self.idx, self.src_place, taken)[0]
         self.t0, self.i, self.last = time.time(), 0, tuple(pose)
+        if not self.order:
+            if not done:
+                raise ValueError("정찰할 구역이 없습니다")
+            self.order, self.facts, self.name = [], {}, "정찰"
+            self.arrived, self.state, self.f = True, "done", None
+            txt = f"정찰할 {len(done)}개 구역은 다른 사용자가 이미 모두 정찰했습니다."
+            return self._state({"say": [txt], "arrived": True, "remaining_m": 0.0, "next": None, "route": [],
+                                "goal": self.name, "progress_m": 0.0}, started=True)
         self.facts = {a: area_facts(self.idx, a) for a in self.order}
         self.name = f"정찰 {len(self.order)}개 구역"
         head = f"{len(self.order)}개 구역을 정찰합니다. 걷는 거리는 약 {nav_half(self.plan_m):g} m입니다."
+        if done:
+            head += f" 다른 사용자가 이미 정찰한 {len(done)}개 구역은 뺐습니다."
         return self._go(pose, head, started=True)
 
     def _cur(self):
@@ -708,18 +785,32 @@ class ReconMission:
         f = self.facts[self.order[self.i]]
         ask = ("지도와 다른 점은 '특이사항'으로 시작해 말하고, 없으면 '이상 없음'이라고 말해 주세요." if not self.results
                else "다른 점은 '특이사항', 없으면 '이상 없음'.")
-        say = say + [f"{f['name']}: {facts_text(f)} {ask}"]
+        others = self.notes_of(self.order[self.i])
+        seen = f" 다른 사용자 특이사항: {'; '.join(others[:3])}." if others else ""
+        say = say + [f"{f['name']}: {facts_text(f)}{seen} {ask}"]
         return {"say": say, "arrived": False, "remaining_m": 0.0, "next": None, **self._route()}
 
-    def _record(self, result):
-        if self.cur_notes and result in ("ok", "skipped", "unconfirmed"):
+    def _record(self, result, by=None):
+        if getattr(self, "cur_notes", None) and result in ("ok", "skipped", "unconfirmed"):
             result = "note"
         f = self.facts[self.order[self.i]]
-        self.results.append({"area": f["area"], "name": f["name"], "result": result, "notes": list(self.cur_notes),
-                             "t_s": round(time.time() - self.t0, 1)})
+        self.results.append({"area": f["area"], "name": f["name"], "result": result,
+                             "notes": list(getattr(self, "cur_notes", []) if result != "by_other" else []),
+                             "t_s": round(time.time() - self.t0, 1), **({"by": by} if by else {})})
 
     def _next(self, pose, say_first):
         self.i += 1
+        others = 0
+        while self.i < len(self.order):  # reconned by another user meanwhile, or another user is going there now
+            sk = self.skip(self.order[self.i])
+            if not sk:
+                break
+            self.cur_notes = []
+            self._record("by_other", sk.get("by"))
+            others += 1
+            self.i += 1
+        if others:
+            say_first = f"{say_first} {others}개 구역은 다른 사용자가 맡아 건너뜁니다.".strip()
         if self.i >= len(self.order):
             st = self._finish("done")
             st["say"] = [" ".join([say_first, st["say"][0]]).strip()]

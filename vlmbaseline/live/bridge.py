@@ -41,6 +41,7 @@ class Bridge(Node):
         super().__init__("vlm_pose_bridge")
         al = json.load(open(a.align))
         self.scene, self.server, self.rate = a.scene or al["scene"], a.server, a.rate
+        self.user = a.user  # several users on one map: the demo server keeps their guidance apart
         self.core = PoseCore(al, gate=not a.no_gate)
         self.log = open(a.log, "a") if a.log else None
         self.raw = open(a.raw, "a") if a.raw else None
@@ -83,7 +84,7 @@ class Bridge(Node):
         rec = self.core.pose()
         if rec is None:
             return
-        rec = {"scene": self.scene, **rec}
+        rec = {"scene": self.scene, **({"user": self.user} if self.user else {}), **rec}
         if self.log:
             self.log.write(json.dumps(rec) + "\n")
             self.log.flush()
@@ -108,6 +109,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--align", required=True)
     ap.add_argument("--scene")
+    ap.add_argument("--user", default="", help="the walker's name on the demo page (?user=); default: the server's")
     ap.add_argument("--server", default="")
     ap.add_argument("--log", default="")
     ap.add_argument("--rate", type=float, default=2.0)

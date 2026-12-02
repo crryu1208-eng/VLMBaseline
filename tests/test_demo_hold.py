@@ -23,6 +23,9 @@ def idx():
     return SpatialIndex(s)
 
 
+K = ("lab", S.ME)  # the default user's key
+
+
 class FakeAgent:
     """Starts an evacuation when it gets a pose (as the model does for '대피하자'); keeps the pose it got."""
     def __init__(self):
@@ -39,6 +42,7 @@ def demo(idx):
     d = object.__new__(S.Demo)
     d.idx, d.agent, d.log = {"lab": idx}, {"lab": FakeAgent()}, None
     d.follow, d.live, d.stt_hint = {}, {}, {}
+    d.shared = {"lab": S.Shared("lab")}
     d.lock, d.flock = threading.Lock(), threading.Lock()
     return d
 
@@ -49,7 +53,7 @@ def pose0(idx):
 
 
 def live(d, pose, age=0.0, localized=True, uncertain=False, why=None):
-    d.live["lab"] = {"seq": 0, "say": [], "t": time.time() - age, "localized": localized, "uncertain": uncertain,
+    d.live[K] = {"seq": 0, "say": [], "t": time.time() - age, "localized": localized, "uncertain": uncertain,
                      "why": why, "pose": list(pose)}
 
 
@@ -75,7 +79,7 @@ def test_no_answer_or_start_from_a_doubtful_pose(idx, kw, want):
     live(d, p, **kw)
     r = d.ask("lab", "여기서 가장 가까운 출구로 대피하자", p, live=True)
     assert r["pose_held"] == want
-    assert d.agent["lab"].got == "unset" and r["follow"] is None and "lab" not in d.follow  # no model call
+    assert d.agent["lab"].got == "unset" and r["follow"] is None and K not in d.follow  # no model call
     assert r["answer"] == S.HOLD_ASK
     r = d.ask("lab", "소화기 몇 개 있어?", p, live=True)  # needs no position: the model answers, without one
     assert r["answer"] != S.HOLD_ASK and d.agent["lab"].got is None
@@ -98,7 +102,7 @@ def test_block_taken_but_no_directions_while_held(idx):
     d = demo(idx)
     live(d, p)
     st = d.ask("lab", "대피하자", p, live=True)["follow"]
-    m = d.follow["lab"]
+    m = d.follow[K]
     pts = walk_route(st["route"])
     for q in pts[:len(pts) // 3]:  # trusted poses come by the live pipeline
         live(d, q)

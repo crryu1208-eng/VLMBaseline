@@ -4,6 +4,7 @@
 # 1. starts the demo server if it is not running (model on the GPU, ~1 min)
 # 2. copies the live files into the hydra-dev container and runs live_localize.sh with BAG=1:
 #    the walk is kept in ~/hydra_data/vlm_walks/<time>/ (poses.jsonl, logs, bag)
+# VLM_USER=<name> names the walker (several users on one map: open the page with &user=<name>)
 # 3. open http://127.0.0.1:8765/?scene=<scene>&live=1 , ask, walk. Enter in this terminal stops (or after MAX_MIN).
 # Needs: outputs/live/maps/<scene>.db (scripts/build_map.sh) and outputs/live/<scene>_align.json (live/align.py).
 set -eo pipefail
@@ -29,6 +30,6 @@ docker cp scripts/live_localize.sh hydra-dev:/tmp/vlmlive/
 docker cp "$DB" hydra-dev:/tmp/vlmlive/$SCENE.db
 docker cp "$ALIGN" hydra-dev:/tmp/vlmlive/${SCENE}_align.json
 OUT=/root/data/vlm_walks/$(date +%Y%m%d_%H%M%S)_$SCENE
-docker exec -it -e BAG=1 -e SCENE="$SCENE" -e MAX_MIN="${MAX_MIN:-15}" hydra-dev \
+docker exec -it -e BAG=1 -e SCENE="$SCENE" -e VLM_USER="${VLM_USER:-}" -e MAX_MIN="${MAX_MIN:-15}" hydra-dev \
   bash /tmp/vlmlive/live_localize.sh /tmp/vlmlive/$SCENE.db /tmp/vlmlive/${SCENE}_align.json "$OUT"
 echo "kept in ~/hydra_data/vlm_walks/$(basename "$OUT")"

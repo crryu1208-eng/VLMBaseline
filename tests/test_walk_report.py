@@ -42,6 +42,7 @@ def test_sysmon_logs_until_stopped():
 def demo():
     d = object.__new__(S.Demo)
     d.idx, d.log, d.live = {"lab": None}, None, {}
+    d.shared = {"lab": S.Shared("lab")}
     d.lock = threading.Lock()
     return d
 
@@ -49,11 +50,11 @@ def demo():
 def test_mark_keeps_the_live_pose_and_its_state():
     d = demo()
     assert d.mark("lab", "A") == {"label": "A", "pose": None, "state": None, "age_s": None}
-    d.live["lab"] = {"t": time.time(), "localized": True, "uncertain": False, "pose": [1.0, 2.0, 0.5]}
+    d.live[("lab", S.ME)] = {"t": time.time(), "localized": True, "uncertain": False, "pose": [1.0, 2.0, 0.5]}
     assert d.mark("lab", "A")["state"] == "ok"
-    d.live["lab"].update(uncertain=True, why="jump")
+    d.live[("lab", S.ME)].update(uncertain=True, why="jump")
     assert d.mark("lab", "A")["state"] == "uncertain:jump"
-    d.live["lab"]["t"] -= 10
+    d.live[("lab", S.ME)]["t"] -= 10
     assert d.mark("lab", "A")["state"] == "lost"
 
 

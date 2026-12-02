@@ -9,12 +9,14 @@
   --bg: #f6f6f4; --panel: #ffffff; --ink: #1d1f22; --muted: #6b7076; --line: #dcdcd8;
   --floor: #e9ece6; --floor-line: #cfd5cb; --obj: #8a94a3; --check: #d9822b; --cite: #2a6fdb;
   --route: #2a6fdb; --me: #c4322b; --kf: #b9bec5; --goal: #bcd3fb;
+  --team: #7b3fb5; --block: #b3261e; --done: #2e8b57;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #17191c; --panel: #202327; --ink: #e8e9ea; --muted: #9aa0a6; --line: #34383d;
     --floor: #2a2e2a; --floor-line: #3a4039; --obj: #7d8794; --check: #e8994a; --cite: #6ea2ff;
     --route: #6ea2ff; --me: #ff6b5f; --kf: #4a4f56; --goal: #2c4a7a;
+    --team: #c08cf0; --block: #ff7a70; --done: #5cc98d;
   }
 }
 * { box-sizing: border-box; }
@@ -49,6 +51,7 @@ button:disabled { opacity: .5; cursor: wait; }
 .log .ua.old { opacity: .7; }
 .log .sys { align-self: center; max-width: 92%; font-size: 13px; background: var(--goal); color: var(--ink);
             border-radius: 8px; padding: 5px 10px; }
+.log .sys.team { background: transparent; border: 1px solid var(--team); }
 .walk { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: none; flex-direction: column; gap: 6px; }
 .walk.on { display: flex; }
 details { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
@@ -75,6 +78,7 @@ details pre { white-space: pre-wrap; font-size: 11.5px; max-height: 320px; overf
     <h1>공간 질의 시험</h1>
     <div class="row">
       <label>공간 <select id="scene"></select></label>
+      <label>사용자 <input id="user" size="6" title="같은 공간의 여러 사용자: 이름이 다르면 안내와 임무가 따로, 막힌 곳·확인한 곳·재집결 지점은 함께"></label>
       <span class="muted" id="status"></span>
     </div>
     <div>
@@ -102,6 +106,9 @@ details pre { white-space: pre-wrap; font-size: 11.5px; max-height: 320px; overf
       <span><i style="background:var(--cite)"></i>답에 나온 물체·경로</span>
       <span><i style="background:var(--me)"></i>내 위치</span>
       <span><i style="background:var(--goal)"></i>목적지 구역</span>
+      <span><i style="background:var(--team)"></i>다른 사용자</span>
+      <span><i style="background:var(--block)"></i>막힌 곳</span>
+      <span><i style="background:var(--done)"></i>확인한 곳</span>
     </div>
   </div>
 </div>
@@ -170,6 +177,7 @@ function draw() {
     route.forEach((q, i) => { const [u, v] = W2S(q[0], q[1]); i ? ctx.lineTo(u, v) : ctx.moveTo(u, v); });
     ctx.stroke(); ctx.setLineDash([]);
   }
+  drawShared();
   if (pose) {
     const [u, v] = W2S(pose[0], pose[1]), a = pose[2];
     ctx.globalAlpha = poseUnsure ? 0.35 : 1;  // live pose that may be wrong: drawn faint
@@ -179,6 +187,61 @@ function draw() {
     ctx.globalAlpha = 1;
   }
 }
+
+// ---------------------------------------------------------------- shared with the other users (demo/shared.py)
+const USER = () => ($("user").value || "").trim() || "나";
+let SH = null, shSeq = null, shVersion = null;
+function drawShared() {
+  if (!SH) return;
+  ctx.font = "12px system-ui";
+  for (const [sym, c] of Object.entries(SH.checked || {})) {  // search targets confirmed by anyone
+    const o = S.objects.find(x => x.sym === sym); if (!o) continue;
+    const [u, v] = W2S(o.c[0], o.c[1]);
+    ctx.strokeStyle = css(c.result === "found" ? "--done" : "--muted"); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(u, v, 8, 0, 7); ctx.stroke();
+  }
+  for (const b of SH.blocks || []) {
+    const [u, v] = W2S(b.xy[0], b.xy[1]);
+    ctx.strokeStyle = css("--block"); ctx.lineWidth = 3; ctx.beginPath();
+    ctx.moveTo(u - 7, v - 7); ctx.lineTo(u + 7, v + 7); ctx.moveTo(u + 7, v - 7); ctx.lineTo(u - 7, v + 7); ctx.stroke();
+  }
+  if (SH.rally) {
+    const a = (S.areas || []).find(x => x.name === SH.rally.name);
+    if (a && a.c) { const [u, v] = W2S(a.c[0], a.c[1]); ctx.fillStyle = css("--team"); ctx.fillText("⚑ 재집결", u - 24, v + 16); }
+  }
+  for (const [name, p] of Object.entries(SH.users || {})) {
+    if (name === USER() || !p.pose || p.age_s > 600) continue;
+    const [u, v] = W2S(p.pose[0], p.pose[1]);
+    ctx.globalAlpha = p.age_s > 30 ? 0.4 : 1;
+    ctx.fillStyle = css("--team"); ctx.beginPath(); ctx.arc(u, v, 6, 0, 7); ctx.fill();
+    ctx.fillText(name, u + 9, v + 4); ctx.globalAlpha = 1;
+  }
+}
+const SH_SAY = {
+  block: e => `막힌 곳 알림${e.area_name ? " (" + e.area_name + ")" : ""}`,
+  checked: e => `${e.name} ${e.result === "found" ? "찾음" : "없음"}`,
+  area: e => `${e.name} 정찰 완료`, note: e => `특이사항: ${e.text}`, rally: e => `재집결 지점을 ${e.name}(으)로 정함`,
+  mission: e => `${e.name || e.mission} ${{started: "시작", done: "마침", cancelled: "그만둠", no_way: "갈 길 없음", stopped: "멈춤"}[e.state] || e.state}`,
+};
+async function sharedPoll() {
+  if (!S) return;
+  let d;
+  try { d = await (await fetch(`/api/shared?scene=${encodeURIComponent(S.name)}&after=${shSeq ?? 0}`)).json(); }
+  catch (e) { return; }
+  if (d.scene !== S.name) return;
+  if (shVersion !== null && d.version !== shVersion) {  // the map was merged / rebuilt: load the new one
+    bubble("sys", "지도가 새 판으로 바뀌어 다시 불러옵니다."); shVersion = d.version; await loadScene(S.name); return;
+  }
+  shVersion = d.version;
+  if (shSeq !== null) for (const e of d.events) {
+    if (e.by === USER() || !SH_SAY[e.kind]) continue;
+    bubble("sys team", `<b>${esc(e.by)}</b>: ${esc(SH_SAY[e.kind](e))}`);
+  }
+  shSeq = d.seq; SH = d; draw();
+}
+setInterval(sharedPoll, 1000);
+try { $("user").value = new URLSearchParams(location.search).get("user") || localStorage.getItem("vlm_user") || ""; } catch (e) {}
+$("user").onchange = () => { try { localStorage.setItem("vlm_user", USER()); } catch (e) {} newChat(); draw(); };
 
 function pick(u, v) {
   let best = null, bd = 12;
@@ -243,13 +306,14 @@ async function loadScene(name) {
   $("status").textContent = "불러오는 중…";
   S = await (await fetch(`/api/scene?name=${encodeURIComponent(name)}`)).json();
   areaOf = {}; for (const a of S.areas || []) for (const p of a.places) areaOf[p] = a.id;
+  SH = null; shSeq = null; shVersion = null;
   pose = null; route = null; goalArea = null; cited = new Set(); newChat(); showPose(); home(); fit();
   $("status").textContent = `물체 ${S.objects.length}개, 장소 ${S.places.length}개`;
 }
 $("scene").onchange = e => loadScene(e.target.value);
 
 function newChat() {
-  if (walking && S) fetch("/api/follow_stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({scene: S.name})});
+  if (walking && S) fetch("/api/follow_stop", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({scene: S.name, user: USER()})});
   setWalk(null); hist = []; $("log").innerHTML = ""; $("trace").textContent = ""; $("time").textContent = ""; }
 $("newchat").onclick = () => { newChat(); route = null; goalArea = null; cited = new Set(); draw(); };
 function bubble(cls, html) { const d = document.createElement("div"); d.className = cls; d.innerHTML = html;
@@ -263,7 +327,7 @@ async function ask() {
   const out = bubble("ua", "생각하는 중…");
   try {
     const r = await fetch("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"},
-                                       body: JSON.stringify({scene: S.name, q, pose, history: hist.slice(-3), live: liveTimer !== null})});
+                                       body: JSON.stringify({scene: S.name, user: USER(), q, pose, history: hist.slice(-3), live: liveTimer !== null})});
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     hist.push({q, a: d.answer});
@@ -315,7 +379,7 @@ function browserSay(t, done) {
 async function followStep() {
   if (!walking || !pose) return null;
   const r = await (await fetch("/api/follow", {method: "POST", headers: {"Content-Type": "application/json"},
-                                               body: JSON.stringify({scene: S.name, pose})})).json();
+                                               body: JSON.stringify({scene: S.name, user: USER(), pose})})).json();
   if (r.error) { bubble("sys", esc(r.error)); stopPlay(); return null; }
   for (const t of r.say) { bubble("sys", esc(t)); speak(t); }
   if (r.rerouted) route = r.route;
@@ -367,7 +431,7 @@ const LIVE_SAY_S = 3, LIVE_SAY = {search: "지도에서 위치를 찾고 있습�
 let liveBad = null;  // {kind, since, said}
 function logSay(text) {  // the server keeps what the page said in the session log (demo/eventlog.py)
   fetch("/api/event", {method: "POST", headers: {"Content-Type": "application/json"},
-                       body: JSON.stringify({kind: "page_say", scene: S.name, text})}).catch(() => {});
+                       body: JSON.stringify({kind: "page_say", scene: S.name, user: USER(), text})}).catch(() => {});
 }
 let lastMark = "A";
 $("mark").onclick = async () => {  // walking test: the live pose on a floor mark (live/walk_report.py compares visits)
@@ -376,7 +440,7 @@ $("mark").onclick = async () => {  // walking test: the live pose on a floor mar
   lastMark = label;
   try {
     const r = await (await fetch("/api/event", {method: "POST", headers: {"Content-Type": "application/json"},
-                                               body: JSON.stringify({kind: "mark", scene: S.name, label})})).json();
+                                               body: JSON.stringify({kind: "mark", scene: S.name, user: USER(), label})})).json();
     bubble("sys", `기준점 ${esc(label)} 기록` + (r.state && r.state !== "ok" ? ` (위치 상태: ${r.state})` : ""));
   } catch (e) { bubble("sys", "기준점 기록 실패"); }
 };
@@ -393,7 +457,7 @@ function liveState(kind) {  // kind: "ok" or a missing / doubtful position ("sea
 }
 async function livePoll() {
   let d;
-  try { d = await (await fetch(`/api/live?scene=${encodeURIComponent(S.name)}&after=${liveSeq ?? 1e9}`)).json(); }
+  try { d = await (await fetch(`/api/live?scene=${encodeURIComponent(S.name)}&user=${encodeURIComponent(USER())}&after=${liveSeq ?? 1e9}`)).json(); }
   catch (e) { $("livestat").textContent = "서버 연결 안 됨"; liveState("lost"); return; }
   if (!d.live) { $("livestat").textContent = "위치 신호 없음"; liveState("lost"); return; }
   // a doubtful pose while guiding is said by the server (it holds the guidance), so only without guidance here
