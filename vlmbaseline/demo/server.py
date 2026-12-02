@@ -183,7 +183,8 @@ class Demo:
                 st = dict(st, answer=f"{first}. {HOLD_GO}", say=[f"{first}. {HOLD_GO}"])
             if st is not None:
                 self._mission_said(name, st, pose)
-                self.ev("mission_control", scene=name, q=q, answer=st["answer"], pose=pose, mission=st["mission"])
+                self.ev("mission_control", scene=name, q=q, answer=st["answer"], pose=pose, mission=st["mission"],
+                        held=held, sec=round(time.perf_counter() - t, 1))
                 return {"answer": st["answer"], "trace": [], "route": None, "cited": [], "warning": None,
                         "goal_area": None, "sec": round(time.perf_counter() - t, 1), "pose_held": held,
                         "follow": {"goal": st.get("goal"), "route": st.get("route"),
@@ -213,7 +214,7 @@ class Demo:
         cited = [x for x in dict.fromkeys(re.findall(r"O\d+", ans)) if x in idx.obj]
         follow = self._start_follow(name, trace, pose)  # no pose (held): no guidance starts
         self.ev("ask", scene=name, q=q, pose=pose, history=len(history or []), answer=ans, tools=compact_trace(trace),
-                follow=follow and follow["goal"], sec=round(time.perf_counter() - t, 1))
+                follow=follow and follow["goal"], held=held, sec=round(time.perf_counter() - t, 1))
         return {"answer": ans, "trace": trace, "route": route, "cited": cited, "warning": warn, "goal_area": goal_area,
                 "follow": follow, "pose_held": held, "sec": round(time.perf_counter() - t, 1)}
 
@@ -330,6 +331,17 @@ class Demo:
             lv["state"] = {k: st.get(k) for k in ("next", "remaining_m", "arrived", "goal", "route", "mission")}
         return {"ok": True, "follow": st}
 
+    def mark(self, name, label):
+        """The walker stands on a floor mark (tape) and presses the page's button: keep the live pose there, so the
+        report can compare visits of the same mark (live/walk_report.py)."""
+        lv = self.live.get(name) or {}
+        age = round(time.time() - lv["t"], 1) if "t" in lv else None
+        state = None if age is None else "lost" if age > LIVE_STALE_S else \
+            "searching" if not lv.get("localized") else f"uncertain:{lv.get('why')}" if lv.get("uncertain") else "ok"
+        rec = {"label": label, "pose": lv.get("pose"), "state": state, "age_s": age}
+        self.ev("mark", scene=name, **rec)
+        return rec
+
     def live_get(self, name, after=0):
         lv = self.live.get(name)
         if lv is None:
@@ -417,6 +429,8 @@ def make_handler(demo: Demo):
                 req = json.loads(self.rfile.read(min(n, 4000)) or b"{}")
                 if req.get("kind") == "page_say" and req.get("scene") in demo.idx:
                     demo.ev("page_say", scene=req["scene"], text=str(req.get("text", ""))[:300])
+                if req.get("kind") == "mark" and req.get("scene") in demo.idx:
+                    return self._send(200, demo.mark(req["scene"], str(req.get("label", ""))[:40]))
                 return self._send(200, {"ok": True})
             if path == "/api/follow_stop":
                 req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -472,6 +486,8 @@ def main():
     ap.add_argument("--no-stt", action="store_true", help="no voice input (Whisper on the GPU, ~1.8 GB)")
     ap.add_argument("--no-log", action="store_true", help="no session log (outputs/logs/, demo/eventlog.py)")
     ap.add_argument("--keep-audio", action="store_true", help="keep the spoken questions next to the log")
+    ap.add_argument("--sys-every", type=float, default=10.0,
+                    help="seconds between battery / heat / GPU readings in the log (demo/sysmon.py); 0: none")
     a = ap.parse_args()
     log = None if a.no_log else EventLog(keep_audio=a.keep_audio)
     demo = Demo(a.scenes, a.model, a.aug, use_model=not a.no_model, use_tts=not a.no_tts, use_stt=not a.no_stt,
@@ -480,6 +496,9 @@ def main():
             keep_audio=a.keep_audio)
     if log:
         print("log:", log.path, flush=True)
+        if a.sys_every > 0:
+            from vlmbaseline.demo import sysmon
+            sysmon.start(demo.ev, a.sys_every)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(demo))
     print(f"http://127.0.0.1:{a.port}", flush=True)
     srv.serve_forever()

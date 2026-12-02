@@ -80,7 +80,8 @@ details pre { white-space: pre-wrap; font-size: 11.5px; max-height: 320px; overf
     <div>
       <div class="row"><b>내 위치</b> <span id="pose" class="muted">정하지 않음 (위치 없이 질문)</span>
         <button id="clear">지우기</button>
-        <label class="muted"><input type="checkbox" id="live"> 실시간 위치</label> <span id="livestat" class="muted"></span></div>
+        <label class="muted"><input type="checkbox" id="live"> 실시간 위치</label> <span id="livestat" class="muted"></span>
+        <button id="mark" title="걷기 시험: 바닥에 표시한 기준점 위에 서서 누르면 그때 위치를 기록합니다">기준점</button></div>
       <div class="muted">지도를 누른 채 끌면 위치와 바라보는 방향이 정해집니다. 확대·축소: 휠 또는 ＋/－, 이동: 오른쪽 버튼(또는 Shift)으로 끌기, 휴대폰은 ✋ 버튼을 켜고 끌기.</div>
     </div>
     <div class="log" id="log"></div>
@@ -368,6 +369,17 @@ function logSay(text) {  // the server keeps what the page said in the session l
   fetch("/api/event", {method: "POST", headers: {"Content-Type": "application/json"},
                        body: JSON.stringify({kind: "page_say", scene: S.name, text})}).catch(() => {});
 }
+let lastMark = "A";
+$("mark").onclick = async () => {  // walking test: the live pose on a floor mark (live/walk_report.py compares visits)
+  const label = (prompt("기준점 이름 (같은 자리는 같은 이름)", lastMark) || "").trim();
+  if (!label) return;
+  lastMark = label;
+  try {
+    const r = await (await fetch("/api/event", {method: "POST", headers: {"Content-Type": "application/json"},
+                                               body: JSON.stringify({kind: "mark", scene: S.name, label})})).json();
+    bubble("sys", `기준점 ${esc(label)} 기록` + (r.state && r.state !== "ok" ? ` (위치 상태: ${r.state})` : ""));
+  } catch (e) { bubble("sys", "기준점 기록 실패"); }
+};
 function liveState(kind) {  // kind: "ok" or a missing / doubtful position ("search" / "lost" / "unsure")
   const now = Date.now() / 1000;
   if (kind === "ok") {
