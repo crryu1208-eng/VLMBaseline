@@ -262,7 +262,7 @@ async function ask() {
   const out = bubble("ua", "생각하는 중…");
   try {
     const r = await fetch("/api/ask", {method: "POST", headers: {"Content-Type": "application/json"},
-                                       body: JSON.stringify({scene: S.name, q, pose, history: hist.slice(-3)})});
+                                       body: JSON.stringify({scene: S.name, q, pose, history: hist.slice(-3), live: liveTimer !== null})});
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     hist.push({q, a: d.answer});

@@ -35,6 +35,14 @@ HOLD_SAY = {"jump": "위치를 다시 확인하고 있습니다. 천천히 걸�
             "lost": "위치가 정확하지 않을 수 있습니다. 지도와 다시 맞출 때까지 안내를 멈춥니다. 주변을 천천히 둘러봐 주세요.",
             "far": "위치가 정확하지 않을 수 있습니다. 지도와 다시 맞출 때까지 안내를 멈춥니다."}
 
+LIVE_STALE_S = 3.0  # no live pose for longer than this: the signal is lost
+LIVE_RECENT_S = 120.0  # a live pose this recent means the page's pose comes from the live pipeline
+HOLD_GO = "지금 위치가 정확하지 않아 길 안내는 잠시 멈춥니다. 위치를 다시 맞추면 이어서 안내합니다."
+HOLD_ASK = "지금 위치가 정확하지 않아 위치를 기준으로 한 답과 안내는 잠시 멈춥니다. 위치를 다시 맞춘 뒤 다시 물어봐 주세요."
+POSE_Q = re.compile(r"여기|지금|내\s*위치|가까운|어떻게\s*가|가는\s*길|길\s*알려|안내|데려|대피|재집결|모이|수색|찾아|정찰|"
+                    r"출구|탈출|가자|가줘|가 줘|가야|왼쪽|오른쪽|앞에|뒤에|주변|근처")
+
+
 class Demo:
     def __init__(self, scenes, model_id, aug, use_model=True, use_tts=True, use_stt=True, log=None):
         self.aug = Path(aug)
@@ -138,23 +146,53 @@ class Demo:
         return [[round(x, 2), round(y, 2)] for x, y in pts]
 
     # ------------------------------------------------------------ ask
-    def ask(self, name, q, pose, history=None):
+    def pose_hold(self, name, live=False):
+        """Why the user's pose must not be used now, or None. Only for a pose from the live pipeline (the page's
+        live switch is on, or a live pose came lately): lost (no pose for LIVE_STALE_S), searching (not on the
+        map), or uncertain (live/posecore.py: jump / lost / far). A pose set on the page by hand is used as is."""
+        lv = self.live.get(name)
+        if not lv or "t" not in lv:
+            return "lost" if live else None
+        age = time.time() - lv["t"]
+        if not live and age > LIVE_RECENT_S:
+            return None
+        if age > LIVE_STALE_S:
+            return "lost"
+        if not lv.get("localized") or not lv.get("pose"):
+            return "searching"
+        if lv.get("uncertain"):
+            return lv.get("why") or "jump"
+        return None
+
+    def ask(self, name, q, pose, history=None, live=False):
         idx = self.idx[name]
         t = time.perf_counter()
         m = self.follow.get(name)
+        held = self.pose_hold(name, live) if pose is not None or live else None
+        if held:
+            pose = None  # no answer, start, reroute or arrival from a position that may be wrong
         if isinstance(m, (SearchMission, EvacMission, ReconMission)) and not m.arrived:
+            nb = len(getattr(m, "blocks", []))
             with self.flock:  # 찾음 / 없음 / 다음 / 그만 / 몇 개 남았어: answered by the mission, no model
-                st = m.control(q, pose)
+                st = m.control(q, pose)  # without a pose: the last trusted one (the block is still taken)
+            if st is not None and held and st.get("say") and \
+                    st.get("mission", {}).get("state") not in ("done", "cancelled", "no_way"):
+                # the mission took the words (a block, a find), but the directions from here are not said
+                first = "막힌 곳을 기록했습니다" if len(getattr(m, "blocks", [])) > nb else \
+                    st["answer"].split(". ")[0].rstrip(".")
+                st = dict(st, answer=f"{first}. {HOLD_GO}", say=[f"{first}. {HOLD_GO}"])
             if st is not None:
                 self._mission_said(name, st, pose)
                 self.ev("mission_control", scene=name, q=q, answer=st["answer"], pose=pose, mission=st["mission"])
                 return {"answer": st["answer"], "trace": [], "route": None, "cited": [], "warning": None,
-                        "goal_area": None, "sec": round(time.perf_counter() - t, 1),
+                        "goal_area": None, "sec": round(time.perf_counter() - t, 1), "pose_held": held,
                         "follow": {"goal": st.get("goal"), "route": st.get("route"),
                                    "remaining_m": st.get("remaining_m"), "mission": st["mission"],
                                    "say": st.get("say", [])}}
         with self.lock:
-            if name in self.agent:
+            if held and POSE_Q.search(q):  # needs the position: said by code, no model (it would guess without one)
+                ans, trace = HOLD_ASK, []
+            elif name in self.agent:
                 here = m.order[m.i] if isinstance(m, ReconMission) and m.state == "confirm" else None  # '여기' = this area
                 ans, trace = self.agent[name].ask(q, pose=pose, history=history, here_area=here)
             else:
@@ -170,12 +208,14 @@ class Demo:
                           if isinstance(tr.get("result"), dict) and isinstance(tr["result"].get("goal_area"), dict)), None)
         warn = next((tr["result"]["warning"] for tr in trace
                      if isinstance(tr.get("result"), dict) and tr["result"].get("warning")), None)
+        if held and POSE_Q.search(q):
+            self.ev("pose_held", scene=name, q=q, why=held)
         cited = [x for x in dict.fromkeys(re.findall(r"O\d+", ans)) if x in idx.obj]
-        follow = self._start_follow(name, trace, pose)
+        follow = self._start_follow(name, trace, pose)  # no pose (held): no guidance starts
         self.ev("ask", scene=name, q=q, pose=pose, history=len(history or []), answer=ans, tools=compact_trace(trace),
                 follow=follow and follow["goal"], sec=round(time.perf_counter() - t, 1))
         return {"answer": ans, "trace": trace, "route": route, "cited": cited, "warning": warn, "goal_area": goal_area,
-                "follow": follow, "sec": round(time.perf_counter() - t, 1)}
+                "follow": follow, "pose_held": held, "sec": round(time.perf_counter() - t, 1)}
 
     # ------------------------------------------------------------ guidance while walking
     def _start_follow(self, name, trace, pose):
@@ -405,7 +445,7 @@ def make_handler(demo: Demo):
                 pose = tuple(float(v) for v in pose) if pose else None
                 hist = [{"q": str(h.get("q", ""))[:300], "a": str(h.get("a", ""))[:1500]}
                         for h in (req.get("history") or [])[-3:] if isinstance(h, dict)]
-                self._send(200, demo.ask(name, q, pose, hist))
+                self._send(200, demo.ask(name, q, pose, hist, live=bool(req.get("live"))))
             except Exception as e:  # report to the page instead of dropping the connection
                 demo.ev("ask_error", q=locals().get("q"), error=f"{type(e).__name__}: {e}")
                 self._send(500, {"error": f"{type(e).__name__}: {e}"})
