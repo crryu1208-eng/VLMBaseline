@@ -23,7 +23,7 @@ from vlmbaseline.demo.eventlog import EventLog, compact_trace, wav_seconds
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.follow import Follower
-from vlmbaseline.spatial.mission import EvacMission, ReconMission, SearchMission
+from vlmbaseline.spatial.mission import EvacMission, RallyMission, ReconMission, SearchMission
 from vlmbaseline.spatial.tools import SpatialIndex
 
 HERE = Path(__file__).parent
@@ -155,7 +155,8 @@ class Demo:
                                    "say": st.get("say", [])}}
         with self.lock:
             if name in self.agent:
-                ans, trace = self.agent[name].ask(q, pose=pose, history=history)
+                here = m.order[m.i] if isinstance(m, ReconMission) and m.state == "confirm" else None  # '여기' = this area
+                ans, trace = self.agent[name].ask(q, pose=pose, history=history, here_area=here)
             else:
                 idx.pose = pose
                 ans, trace = "(모델 없이 실행 중: 도구 결과만 보여줍니다)", self._tools_only(idx, q)
@@ -184,12 +185,15 @@ class Demo:
             return None
         for tr in reversed(trace):
             r = tr.get("result")
-            if tr["tool"] not in ("guide_me", "search_mission", "evacuate", "recon_mission") or not isinstance(r, dict) or "error" in r:
+            if tr["tool"] not in ("guide_me", "search_mission", "evacuate", "recon_mission", "rally") or \
+                    not isinstance(r, dict) or "error" in r or (tr["tool"] == "rally" and r.get("mission") != "rally"):
                 continue
             if tr["tool"] == "search_mission":
                 f = SearchMission(self.idx[name], tr["args"].get("labels", ""), tr["args"].get("area"))
             elif tr["tool"] == "evacuate":
                 f = EvacMission(self.idx[name], tr["args"].get("goal"))
+            elif tr["tool"] == "rally":
+                f = RallyMission(self.idx[name])
             elif tr["tool"] == "recon_mission":
                 f = ReconMission(self.idx[name], tr["args"].get("areas"))
             elif isinstance(r.get("goal"), dict) and r["goal"].get("symbol"):

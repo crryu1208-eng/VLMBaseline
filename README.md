@@ -82,7 +82,8 @@ without `pose`, guidance needs a start object named in the question.
 
 Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [docs/bench_2026-11-24_lab_merge.md](docs/bench_2026-11-24_lab_merge.md),
 [docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings);
-missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search), [docs/bench_2026-11-30_evac.md](docs/bench_2026-11-30_evac.md) (evacuation route with detour), [docs/bench_2026-12-01_recon.md](docs/bench_2026-12-01_recon.md) (area reconnaissance report), [docs/bench_2026-12-01_exits.md](docs/bench_2026-12-01_exits.md) (entrances and passages).
+missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search), [docs/bench_2026-11-30_evac.md](docs/bench_2026-11-30_evac.md) (evacuation route with detour), [docs/bench_2026-12-01_recon.md](docs/bench_2026-12-01_recon.md) (area reconnaissance report), [docs/bench_2026-12-01_exits.md](docs/bench_2026-12-01_exits.md) (entrances and passages), [docs/bench_2026-12-01_rally.md](docs/bench_2026-12-01_rally.md) (rally point);
+unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (what the map does not have).
 
 ## Licenses
 

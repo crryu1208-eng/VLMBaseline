@@ -319,7 +319,7 @@ async function followStep() {
   for (const t of r.say) { bubble("sys", esc(t)); speak(t); }
   if (r.rerouted) route = r.route;
   showReport(r.mission);
-  $("walkinfo").textContent = missionText(r.mission) + (r.arrived ? (r.mission ? ({evacuate: "대피 끝", recon: "정찰 끝"}[r.mission.kind] || "수색 끝") : "도착")
+  $("walkinfo").textContent = missionText(r.mission) + (r.arrived ? (r.mission ? ({evacuate: "대피 끝", rally: "재집결 끝", recon: "정찰 끝"}[r.mission.kind] || "수색 끝") : "도착")
     : r.mission && r.mission.state === "confirm" ? (r.mission.kind === "recon" ? "보고 기다림 ('이상 없음' / '특이사항 …' / '다음')" : "확인 기다림 ('찾음' / '없음' / '다음')")
     : `남은 거리 ${r.remaining_m} m` + (r.next ? ` · ${r.next.in_m} m 뒤 ${r.next.turn}` : ""));
   if (r.mission && r.mission.state === "confirm") stopPlay();
@@ -335,7 +335,7 @@ function showReport(m) {
 }
 function missionText(m) {
   if (!m) return "";
-  if (m.kind === "evacuate") return `대피${m.blocks && m.blocks.length ? ` (막힘 ${m.blocks.length})` : ""} · `;
+  if (m.kind === "evacuate" || m.kind === "rally") return `${m.kind === "rally" ? "재집결" : "대피"}${m.blocks && m.blocks.length ? ` (막힘 ${m.blocks.length})` : ""} · `;
   return `${m.kind === "recon" ? "정찰" : "수색"} ${Math.min(m.i + 1, m.n)}/${m.n} · `;
 }
 function stopPlay() { if (timer) clearInterval(timer); timer = null; }

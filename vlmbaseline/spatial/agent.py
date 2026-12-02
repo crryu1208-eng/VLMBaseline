@@ -45,7 +45,8 @@ POSE_RULE = """
 - '대피', '후송', '탈출', '빠져나가야'처럼 위급한 이동은 evacuate를 한 번 호출하세요(목적지를 말했을 때만 goal).
   답은 어디로(goal) 몇 m인지만 짧게 말하세요. 막힌 길 우회는 서버가 합니다.
 - 구역을 '정찰해', '둘러보고 보고해'는 recon_mission을 한 번 호출하세요(구역을 말했으면 areas, 이 층 전체면 비움).
-  구역마다 안내와 보고서는 서버가 합니다."""
+  구역마다 안내와 보고서는 서버가 합니다.
+- '재집결', '다시 모이자', '모일 곳', '집결 지점'은 rally를 한 번 호출하세요(장소를 말했을 때만 point). 답은 서버가 씁니다."""
 
 def label_ko(l):
     """A label as the prompt lists it: 'sign(안내판)'."""
@@ -58,6 +59,18 @@ DEIXIS = re.compile(r"거기|그곳|그 곳|그거|그것|그 물체|그 옆|그
 HISTORY_TURNS = 3
 WAY = re.compile(r"가는 길|어떻게 가|안내해|데려다|찾아가")  # asks for a walking route
 OTHER = re.compile(r"다른 거|다른 것|다른 데|또 있")
+HERE = re.compile(r"여기|이 구역|이곳|이 공간|이 방")  # '여기 소화기 몇 개?' = in the area the user is in
+RALLY_ASK = re.compile(r"어디(가|로|에서|서|쯤)?\s*(모이는|모이면|모일|집결하는|좋|나아|나을)|추천|정해\s*줘|골라\s*줘|어디로\s*할까")
+RALLY_SET = re.compile(r"(으로|로)\s*(하자|할게|하죠|정하자|정할게|정해|바꾸자|바꿀게|바꿔)|정하자|정할게|지정")
+RALLY_GO = re.compile(r"모이자|모여|모입시다|집결하자|집결해|가자|이동|데려|안내")
+# '<X> 어디 있어?', '<X> 몇 개 있어?', '여기서 가장 가까운 <X>까지 어떻게 가?', '<X>는 어떤 곳이야?': the X asked about
+NOUN = re.compile(r"^\s*(?:여기서|여기|지금|이 층에서?|이 근처에?|근처에)?\s*(?:가장|제일)?\s*(?:가까운)?\s*(.+?)\s*(?:은|는|이|가|을|를|으로|로)?"
+                  r"\s*(?:어디|몇\s*개|몇\s*곳|까지|가는\s*길|어떤\s*곳|어떻게\s*가)")
+PLACE_WORDS = re.compile(r"출입구|출구|비상구|진입로|탈출로|통로|나가는|들어오는|대피|재집결|집결|모일|여기|거기|저기|그곳|이곳|그거|이거|"
+                         r"다른|방향|앞|뒤|옆|왼쪽|오른쪽|주변|근처|정찰|수색")
+MISSION_WORDS = re.compile(r"출입구|출구|비상구|진입로|탈출로|통로|나가는|들어오는|대피|후송|재집결|집결|모이|정찰|수색|찾아|확인해|둘러")
+EXIT_Q = re.compile(r"출입구|출구|비상구|진입로|탈출로|통로|문|나가|들어오|들어가")
+EVAC_Q = re.compile(r"대피|후송|빠져나가")
 PROMISE = re.compile(r"(보겠습니다|확인하겠습니다|찾아보겠습니다|드리겠습니다|안내하겠습니다|알려드릴게요)\W*$")
 
 
@@ -109,8 +122,9 @@ class Agent:
                                       eos_token_id=self.eos)
         return prefix + self.proc.tokenizer.decode(out[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
 
-    def ask(self, question, pose=None, history=None):
+    def ask(self, question, pose=None, history=None, here_area=None):
         """pose: (x, y, yaw) of the user now, or None (then guidance needs a start object).
+        here_area: the area '여기' means (a reconnaissance waiting in an area); default the area of the pose.
         history: earlier turns of this conversation, [{"q": question, "a": answer}, ...] oldest first;
         the last HISTORY_TURNS are given to the model as plain text turns (their tool calls are not)."""
         self.idx.pose = pose
@@ -120,7 +134,6 @@ class Agent:
         for h in past:
             msgs += [{"role": "user", "content": [{"type": "text", "text": str(h["q"])}]},
                      {"role": "assistant", "content": [{"type": "text", "text": str(h["a"])}]}]
-        msgs.append({"role": "user", "content": [{"type": "text", "text": question}]})
         trace, nudged, checked, named, area_fix, way_fix, other_fix = [], False, False, False, False, False, False
         retried = False
         before = [x for x in re.findall(r"O\d+", past[-1]["a"]) if x in self.idx.obj] if past else []
@@ -128,11 +141,27 @@ class Agent:
         asked_areas = {k: n for k, n in asked_areas.items()  # keep '책장 있는 열람 공간', drop a shorter name inside it
                        if not any(n != m and n in m for m in asked_areas.values())}
         asked = set(re.findall(r"O\d+", question.upper()))
+        said = question  # the question as the model sees it (a hint added for '거기' = an area)
         if past and DEIXIS.search(question):  # '거기서 ...': symbols and areas of the turn before count as said
             asked |= {x for x in re.findall(r"O\d+", past[-1]["q"].upper() + " " + past[-1]["a"]) if x in self.idx.obj}
             if not asked_areas:
                 asked_areas = {k: r["이름"] for k, r in self.idx.s.areas.items()
                                if r.get("이름") and r["이름"] in past[-1]["q"]}
+                asked_areas = {k: n for k, n in asked_areas.items()
+                               if not any(n != m and n in m for m in asked_areas.values())}
+                if len(asked_areas) == 1 and not self._labels_in(past[-1]["q"], asked_areas):
+                    said = f"{question} ('거기'는 앞에서 말한 구역 '{next(iter(asked_areas.values()))}'입니다.)"
+        # '<구역>으로 가는 길' / '거기로 가는 길' after '<구역>은 어떤 곳이야?': guidance to the area, not to an object
+        area_way = pose is not None and bool(WAY.search(question)) and len(asked_areas) == 1 and \
+            not self._labels_in(question, asked_areas) and not re.search(r"O\d+", question.upper()) and \
+            not (past and DEIXIS.search(question) and self._labels_in(past[-1]["q"], asked_areas))
+        here = here_area if here_area is not None else (self.idx.area_of.get(self.idx._pose_place(pose))
+                                                        if pose is not None and self.idx.s.areas else None)
+        msgs.append({"role": "user", "content": [{"type": "text", "text": said}]})
+        if not (past and DEIXIS.search(question)):
+            none = self._absent(question, asked_areas)
+            if none:
+                return none, []
         for _ in range(self.max_steps):
             text = self._gen(msgs)
             calls = parse_calls(text)
@@ -168,7 +197,7 @@ class Agent:
                               f"'{miss}'은(는) 물체가 아니라 구역 이름입니다. area 인자에 '{miss}'를 그대로 넣어 다시 안내하세요."}]}]
                     continue
                 tools_ran = {t["tool"] for t in trace}
-                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission", "evacuate", "recon_mission"} \
+                if WAY.search(question) and not way_fix and not tools_ran & {"guide_me", "guide_to", "route", "search_mission", "evacuate", "recon_mission", "rally"} \
                         and tools_ran & {"nearest", "find", "search", "object_info", "distance", "areas", "area_info",
                                          "where_am_i", "around_me"}:
                     way_fix = True  # looked things up but gave no walking route
@@ -203,6 +232,10 @@ class Agent:
                 return self._mission_answer(self._with_related(text, trace), trace), trace
             msgs.append({"role": "assistant", "content": [{"type": "text", "text": text}]})
             for name, args in calls:
+                if name in ("guide_me", "guide_to") and area_way:
+                    name, args = "guide_me", {"area": next(iter(asked_areas.values()))}
+                if name == "exits" and EVAC_Q.search(question) and pose is not None:
+                    name = "evacuate"  # '가장 가까운 출구로 대피하자' on a floor without exits: evacuate says so
                 st = str(args.get("start", "")).strip().upper()
                 if name in ("route", "guide_to") and st not in asked:
                     res = {"error": f"출발 물체 {st or '(없음)'}는 사용자가 말하지 않았습니다. 사용자의 현재 위치를 모르면 "
@@ -214,8 +247,18 @@ class Agent:
                         args = self._evac_args(question, args, asked_areas)
                     elif name == "exits":
                         args = {"area": next(iter(asked_areas.values()))} if len(asked_areas) == 1 else {}
+                        if not EXIT_Q.search(question) or EVAC_Q.search(question):  # '콘센트 어디야?', '대피하자'
+                            res = {"error": "exits는 출입구·문·통로를 묻는 질문에만 씁니다. 대피는 evacuate를, 다른 질문은 "
+                                            "알맞은 도구를 쓰거나 지도로 알 수 없으면 그렇게 답하세요."}
+                            trace.append({"tool": name, "args": args, "result": res})
+                            msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]})
+                            continue
                     elif name == "recon_mission":
                         args = self._recon_args(question, args, asked_areas)
+                    elif name == "rally":
+                        args = self._rally_args(question, args, asked_areas)
+                    elif name in ("count", "find") and here is not None and HERE.search(question) and not args.get("area"):
+                        args = dict(args, area=str(here))
                     res = self.idx.call(name, args)
                 trace.append({"tool": name, "args": args, "result": res})
                 msgs.append({"role": "tool", "content": [{"type": "text", "text": json.dumps(for_model(res), ensure_ascii=False)}]})
@@ -254,6 +297,94 @@ class Agent:
         g = str(args.get("goal") or "").strip()
         return {"goal": g} if g and g in question else {}
 
+    def _absent(self, question, asked_areas):
+        """The answer, written by code, when the question asks for a thing the map has none of (the model would
+        offer another kind as if it were the thing: 자동심장충격기 -> 소화기); None otherwise.
+        A: a label named in the question with no object, no other label named, and no object the VLM gave that name.
+        B: no label named at all, and the thing asked about ('자판기', '식당') is no area and in no object's or area's
+           description (a description such as '앉을 곳' or '음식을 데우는 기계' is left to the model's search)."""
+        q = question
+        for n in asked_areas.values():
+            q = q.replace(n, " ")
+        if asked_areas or re.search(r"O\d+", q.upper()) or MISSION_WORDS.search(q):
+            return None  # exits, evacuation, rally, missions: their tools say what is there
+        texts = [" ".join(str(v) for v in (o.vlm or {}).values()) for o in self.idx.s.objects]
+        atexts = {r.get("이름") or f"구역 {a}": " ".join(str(v) for v in r.values() if isinstance(v, (str, list)))
+                  for a, r in self.idx.s.areas.items()}
+
+        def described(word):  # an object's description has it: the model's search may find the right one
+            return any(word in t for t in texts)
+
+        def none_but(word, said):
+            """'지도에는 X가 없습니다', and the areas whose description mentions it (seen there, never mapped)."""
+            where = [n for n, t in atexts.items() if word in t and n != word]
+            if where:
+                return f"지도에는 {josa(said, ('으로', '로'))} 표시된 물체가 없습니다(녹화한 범위 기준). 다만 " \
+                       f"{', '.join(where[:3])} 구역 설명에 {josa(word, ('이', '가'))} 나옵니다."
+            return None
+
+        eng = [l for l in self.idx.labels if re.search(r"(?<![A-Za-z])" + re.escape(l) + r"(?![A-Za-z])", q)]
+        ko = {l: n for l, n in KO.items() if re.search(r"(?<![가-힣])" + re.escape(n), q)}
+        ko = {l: n for l, n in ko.items() if not any(n != m and n in m for m in ko.values())}
+        if eng:
+            return None
+        m = NOUN.match(q)
+        noun = m.group(1).strip(" ?.,'\"") if m else None
+        if ko:
+            if noun and noun not in ko.values():
+                return None  # '컴퓨터 열람 공간까지': more than a label; left to the model
+            missing = [l for l in ko if not self.idx._match(l) and not described(ko[l])]
+            if missing and len(missing) == len(ko):
+                names = [ko[l] for l in missing]
+                if len(names) == 1 and none_but(names[0], names[0]):
+                    return none_but(names[0], names[0])
+                return f"지도에는 {josa(' · '.join(names), ('이', '가'))} 없습니다(녹화한 범위 기준)."
+            return None
+        if not noun:
+            return None
+        words = noun.split()
+        if not noun or len(noun) < 2 or PLACE_WORDS.search(noun) or re.search(r"[A-Za-z]", noun) or \
+                re.search(r"(곳|것|거|데|쪽)$", noun) or any(re.search(r"[는은을를의한운큰할]$", w) for w in words[:-1]) or \
+                len(words) > 3 or described(noun) or described(words[-1]):
+            return None
+        try:
+            self.idx._area_arg(noun)
+            return None
+        except (KeyError, ValueError):
+            pass
+        if none_but(noun, f"'{noun}'"):
+            return none_but(noun, f"'{noun}'")
+        return f"지도에는 '{noun}'에 해당하는 물체나 구역이 없습니다(녹화한 범위 기준)."
+
+    def _labels_in(self, text, asked_areas):
+        """Labels whose Korean names start a word of the text (area names taken out first)."""
+        for n in asked_areas.values():
+            text = text.replace(n, " ")
+        return [l for l, n in KO.items() if re.search(r"(?<![가-힣])" + re.escape(n), text)]
+
+    def _rally_args(self, question, args, asked_areas):
+        """rally as the question says it: the place named in it (an area, a label, a symbol), else the model's point
+        when its words are in the question; the mode from the words ('어디가 좋아' suggest, '<곳>으로 하자' set,
+        else go)."""
+        sym = [x for x in re.findall(r"O\d+", question.upper()) if x in self.idx.obj]
+        if len(asked_areas) == 1:
+            point = next(iter(asked_areas.values()))
+        elif sym:
+            point = sym[0]
+        else:
+            said = [l for l in self._labels_in(question, asked_areas) if l in self.idx.labels]
+            hits = {l: KO[l] for l in said}
+            said = [l for l, n in hits.items() if not any(n != m and n in m for m in hits.values())]
+            g = str(args.get("point") or "").strip()
+            point = said[0] if said else (g if g and g in question else None)
+        if RALLY_ASK.search(question):
+            mode = "suggest"
+        elif RALLY_SET.search(question) and not RALLY_GO.search(question):
+            mode = "set" if point else "suggest"
+        else:
+            mode = "go"
+        return {"mode": mode, **({"point": point} if point else {})}
+
     @staticmethod
     def _recon_args(question, args, asked_areas):
         """recon_mission as the question says it: the areas named in it, else the model's areas only when their
@@ -281,8 +412,13 @@ class Agent:
                 if r["walking_m"] < 1.0:
                     return f"이미 대피 지점인 {r['goal']}에 있습니다."
                 return f"{josa(r['goal'], ('으로', '로'))} 대피합니다. 걷는 거리는 약 {r['walking_m']:g} m입니다."
-            if t["tool"] == "exits" and r.get("summary"):
+            if t["tool"] in ("exits", "rally") and r.get("summary"):
                 return r["summary"]
+            if t["tool"] == "count" and r.get("area"):
+                ko = KO.get(r["matched_labels"][0], r["label"]) if r["matched_labels"] else KO.get(r["label"], r["label"])
+                where = f"지금 있는 {r['area']}에는 "
+                return (f"{where}{ko} {r['count']}개 있습니다" if r["count"] else f"{where}{josa(ko, ('이', '가'))} 없습니다") + \
+                    f"(층 전체 {r['floor_count']}개)."
             if t["tool"] == "recon_mission":
                 return f"{r['count']}개 구역을 정찰합니다: {', '.join(r['areas'][:6])}" + \
                     (" 등" if len(r["areas"]) > 6 else "") + f". 걷는 거리는 약 {r['walking_m']:g} m입니다."

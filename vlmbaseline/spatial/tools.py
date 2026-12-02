@@ -78,6 +78,7 @@ class SpatialIndex:
         # areas (scene.areas, from attach_areas before building the index): place -> area id
         self.area_of = {p: a for a, r in scene.areas.items() for p in r.get("places", [])}
         self.pose = None  # (x, y, yaw) of the user, set by set_pose(); enables around_me / guide_me
+        self.rally_at = None  # the rally point set in the conversation (mission.rally_plan): {'kind', 'ref', 'name'}
 
     def set_pose(self, x, y, yaw):
         """User position (m, world) and heading (radians from the world x axis)."""
@@ -189,14 +190,31 @@ class SpatialIndex:
         return {"related": out, "note": "related = other labels worth naming besides; not part of the count"} \
             if out else {}
 
-    def count(self, label):
-        hit = self._match(label)
-        return {"label": label, "count": len(hit), "matched_labels": sorted({o.label for o in hit}),
-                "objects": [o.symbol for o in hit], **self._related(label, hit)}
+    def _in_area(self, hit, area):
+        """Objects of hit in the area (id or name), the area's name; (hit, None) when no area is given."""
+        if area in (None, ""):
+            return hit, None
+        aid = self._area_arg(area)
+        return [o for o in hit if self.area_of.get(o.place) == aid], self.s.areas[aid].get("이름") or f"구역 {aid}"
 
-    def find(self, label):
+    def count(self, label, area=None):
+        """area (not in the schema: set by the agent for '여기 X 몇 개?' when the user's area is known) = only the
+        objects in that area, with the floor's count besides."""
         hit = self._match(label)
-        return {"label": label, "objects": [self._brief(o) for o in hit], **self._related(label, hit, brief=True)}
+        sub, an = self._in_area(hit, area)
+        r = {"label": label, "count": len(sub), "matched_labels": sorted({o.label for o in sub}),
+             "objects": [o.symbol for o in sub], **self._related(label, hit)}
+        if an is not None:
+            r.update(area=an, floor_count=len(hit))
+        return r
+
+    def find(self, label, area=None):
+        hit = self._match(label)
+        sub, an = self._in_area(hit, area)
+        r = {"label": label, "objects": [self._brief(o) for o in sub], **self._related(label, hit, brief=True)}
+        if an is not None:
+            r.update(area=an, floor_count=len(hit))
+        return r
 
     def object_info(self, symbol):
         o = self._o(symbol)
@@ -425,6 +443,14 @@ class SpatialIndex:
         self._need_pose()
         return recon_plan(self, areas)
 
+    def rally(self, point=None, mode="go"):
+        """Rally point: recommend one (mode 'suggest'), remember one ('set') or guide there ('go'); the mode is set
+        by the agent from the question (not in the schema). The demo server runs the guidance (mission.RallyMission)."""
+        from vlmbaseline.spatial.mission import rally_plan
+        if mode not in ("go", "set", "suggest"):
+            raise ValueError("mode must be go, set or suggest")
+        return rally_plan(self, point, mode)
+
     def exits(self, area=None):
         """Entrances and passages: exits (door, glass door, elevator, stairs) by area with the state seen when
         recorded and the areas each joins, open ones, passages between areas, nearest exits from the user."""
@@ -567,4 +593,10 @@ POSE_TOOLS = [
        label={"type": "string", "description": "only this English label (optional)", "optional": True},
        side={"type": "string", "enum": ["앞", "왼쪽", "오른쪽", "뒤"],
              "description": "only objects on this side of the user (optional)", "optional": True}),
+    _t("rally", "Rally point of the team (재집결): recommend where to gather, remember the point the user names, or "
+       "guide the user there; the server guides and re-plans around blocked passages. Use for '재집결하자', '다시 "
+       "모이자', '로비에서 다시 모이자', '재집결 지점은 엘리베이터 앞으로 하자', '어디서 모이는 게 좋아?'. Not for "
+       "evacuation (= evacuate).",
+       point={"type": "string", "description": "only when the user named the place: area name in Korean, English "
+              "label or object symbol", "optional": True}),
 ]

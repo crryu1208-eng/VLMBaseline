@@ -238,3 +238,38 @@ def test_recon_walk_notes_and_report(idx):
     assert rep["results"][0]["notes"] == ["문이 열려 있음"]
     assert len(rep["text"].splitlines()) == len(plan) and "문이 열려 있음" in rep["text"].splitlines()[0]
     assert "정찰을 마쳤습니다" in st["say"][0]
+
+
+def test_rally_suggest_set_and_go(idx):
+    if not idx.s.areas:
+        pytest.skip("no areas")
+    idx.rally_at = None
+    pose = start_pose(idx)
+    rank = M.rally_rank(idx)
+    ok = [r for r in rank if r["ok"]]
+    assert ok and all("복도" not in r["name"] for r in ok)
+    assert [r["mean_m"] for r in ok] == sorted(r["mean_m"] for r in ok)
+    r = M.rally_plan(idx, None, "suggest", pose)
+    assert r["rally_point"] == ok[0]["name"] and idx.rally_at["name"] == ok[0]["name"]  # kept when none was set
+    assert ok[0]["name"] in r["summary"] and "정해 두었습니다" in r["summary"]
+    names = [a.get("이름") for a in idx.s.areas.values()]
+    if "엘리베이터 앞" in names:
+        assert M.rally_plan(idx, "엘리베이터", "set", pose)["rally_point"] == "엘리베이터 앞"  # the area, not O416
+    far = max((a for a in idx.s.areas if idx.area_of.get(idx._pose_place(pose)) != a),
+              key=lambda a: len(idx.s.areas[a]["places"]))
+    name = idx.s.areas[far]["이름"]
+    assert M.rally_plan(idx, name, "set", pose)["rally_point"] == name
+    g = M.rally_plan(idx, None, "go", pose)
+    assert g["mission"] == "rally" and g["goal"] == name and g["chosen_by"] == "set"
+    m = M.RallyMission(idx)
+    st = m.start(pose)
+    assert st["say"][0].startswith("재집결 지점") and m.report()["kind"] == "rally"
+    assert m.control("다른 출구로 가자", pose) is None  # one rally point: nothing else to switch to
+    for p in walk_route(st["route"]):
+        st = m.update(p)
+        if m.arrived:
+            break
+    assert m.state == "done" and "재집결 안내를 마칩니다" in st["say"][0]
+    assert idx.area_of.get(idx._pose_place(p)) == far or min(
+        np.linalg.norm(idx.place[q].center[:2] - np.asarray(p[:2])) for q in idx.s.areas[far]["places"]) < 2.5
+    idx.rally_at = None
