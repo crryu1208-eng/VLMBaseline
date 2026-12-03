@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -27,7 +28,35 @@ SCENE = ("다음은 실내 공간의 3D 씬그래프 물체 목록입니다. 좌
          "질문: {q}\n답만 짧게 쓰세요.")
 
 
+class ServerModel:
+    """An OpenAI-compatible server (vLLM, llama.cpp) standing in for a transformers model in the text-only agent:
+    generate() sends the prompt token ids to /v1/completions (greedy) and returns them followed by the generated
+    ids, so Agent._gen runs unchanged. Set VLM_SERVER=http://host:port to use it in every bench that calls load()."""
+
+    device = "cpu"
+
+    def __init__(self, url, tokenizer):
+        import requests
+        self.url, self.tok, self.http = url.rstrip("/"), tokenizer, requests.Session()
+        self.name = self.http.get(self.url + "/v1/models", timeout=10).json()["data"][0]["id"]
+
+    def generate(self, input_ids=None, attention_mask=None, max_new_tokens=256, do_sample=False, eos_token_id=None,
+                 **kw):
+        if kw.get("pixel_values") is not None:
+            raise NotImplementedError("ServerModel is text only")
+        ids = input_ids[0].tolist()
+        body = dict(model=self.name, prompt=ids, max_tokens=max_new_tokens, temperature=0.0,
+                    stop_token_ids=list(eos_token_id or []))
+        r = self.http.post(self.url + "/v1/completions", json=body, timeout=600)
+        r.raise_for_status()
+        new = self.tok(r.json()["choices"][0]["text"], add_special_tokens=False).input_ids
+        return torch.tensor([ids + new])
+
+
 def load(model_id, quant):
+    if os.environ.get("VLM_SERVER"):  # model_id still names the processor (chat template, tokenizer)
+        proc = AutoProcessor.from_pretrained(model_id)
+        return proc, ServerModel(os.environ["VLM_SERVER"], proc.tokenizer)
     q = None
     if quant == "4bit":
         q = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16,
