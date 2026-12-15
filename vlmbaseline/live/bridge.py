@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import urllib.request
 
@@ -42,6 +43,7 @@ class Bridge(Node):
         al = json.load(open(a.align))
         self.scene, self.server, self.rate = a.scene or al["scene"], a.server, a.rate
         self.user = a.user  # several users on one map: the demo server keeps their guidance apart
+        self.token = os.environ.get("VLM_TOKEN", "")  # a team with a code (demo/team.py): the walker's join token
         self.core = PoseCore(al, gate=not a.no_gate)
         self.log = open(a.log, "a") if a.log else None
         self.raw = open(a.raw, "a") if a.raw else None
@@ -84,7 +86,8 @@ class Bridge(Node):
         rec = self.core.pose()
         if rec is None:
             return
-        rec = {"scene": self.scene, **({"user": self.user} if self.user else {}), **rec}
+        rec = {"scene": self.scene, **({"user": self.user} if self.user else {}),
+               **({"token": self.token} if self.token else {}), **rec}
         if self.log:
             self.log.write(json.dumps(rec) + "\n")
             self.log.flush()

@@ -127,7 +127,9 @@ def far_pose(idx, goals):
             for p in pts[:len(pts) // 3]:
                 m.update(p)
             m.control("길이 막혔어", pts[len(pts) // 3 - 1])
-            if m.state == "going":  # a way round exists from here
+            ok = m.state == "going"  # a way round exists from here
+            idx.blocks.reset()  # the probe's block is not the test's
+            if ok:
                 return pose
     return None
 
@@ -160,8 +162,8 @@ def test_evac_block_replans_around(idx):
         m.update(p)
     here = pts[len(pts) // 3 - 1]
     st = m.control("앞이 막혔어요", here)
-    assert st is not None and "막힌 곳을 피해" in st["answer"] and m.blocks and m.view.closed
-    assert idx._pose_place(here) not in m.view.closed  # the user's own place stays open
+    assert st is not None and "막힌 곳을 피해" in st["answer"] and m.blocks and idx.blocks.closed_places()
+    assert idx._pose_place(here) not in idx.blocks.closed_places()  # the user's own place stays open
     # the new route keeps clear of the block point
     from vlmbaseline.spatial.follow import _seg_near
     line = np.asarray(st["route"])
@@ -250,15 +252,20 @@ def test_rally_suggest_set_and_go(idx):
     assert ok and all("복도" not in r["name"] for r in ok)
     assert [r["mean_m"] for r in ok] == sorted(r["mean_m"] for r in ok)
     r = M.rally_plan(idx, None, "suggest", pose)
-    assert r["rally_point"] == ok[0]["name"] and idx.rally_at["name"] == ok[0]["name"]  # kept when none was set
-    assert ok[0]["name"] in r["summary"] and "정해 두었습니다" in r["summary"]
+    assert r["rally_point"] is None and idx.rally_at is None  # a recommendation changes nothing (design 2.1)
+    assert ok[0]["name"] in r["summary"] and "정해 둔 재집결 지점은 없습니다" in r["summary"]
+    g0 = M.rally_plan(idx, None, "go", pose)
+    assert g0["chosen_by"] == "suggested" and g0["goal"] == ok[0]["name"] and idx.rally_at is None
     names = [a.get("이름") for a in idx.s.areas.values()]
     if "엘리베이터 앞" in names:
         assert M.rally_plan(idx, "엘리베이터", "set", pose)["rally_point"] == "엘리베이터 앞"  # the area, not O416
     far = max((a for a in idx.s.areas if idx.area_of.get(idx._pose_place(pose)) != a),
               key=lambda a: len(idx.s.areas[a]["places"]))
     name = idx.s.areas[far]["이름"]
-    assert M.rally_plan(idx, name, "set", pose)["rally_point"] == name
+    p = M.rally_plan(idx, name, "set", pose)
+    assert p["proposal"]["kind"] == "rally_set" and idx.rally_at is None  # proposed, not yet the rally point
+    M.apply_rally(idx, p)
+    assert idx.rally_at["name"] == name
     g = M.rally_plan(idx, None, "go", pose)
     assert g["mission"] == "rally" and g["goal"] == name and g["chosen_by"] == "set"
     m = M.RallyMission(idx)

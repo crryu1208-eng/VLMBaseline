@@ -16,6 +16,9 @@ Missions use it through skip_obj / skip_area / notes_of / blocks (spatial/missio
 left out, what another user is heading to now goes last, blocks and notes from anyone are taken.
 Map version: the export the scene was loaded from (folder and dsg.json time); a page that sees another version
 reloads the map.
+With a store (demo/store.py, the server's SQLite file) the events are written there, numbered by the database, in one
+order with the team's own events (assignments, observations, the confirmed rally point: demo/team.py); the state
+below stays in memory as before.
 """
 from __future__ import annotations
 
@@ -25,8 +28,8 @@ KEEP = 2000  # events kept (a page further behind gets the whole state again: 'r
 
 
 class Shared:
-    def __init__(self, scene, version=""):
-        self.scene, self.version = scene, version
+    def __init__(self, scene, version="", store=None):
+        self.scene, self.version, self.store = scene, version, store
         self.seq, self.events = 0, []
         self.users = {}  # user -> {'pose', 't', 'state', 'area', 'mission'}
         self.blocks = []  # {'xy', 'places', 'by', 't'}
@@ -38,19 +41,31 @@ class Shared:
 
     # ------------------------------------------------------------ events
     def add(self, kind, by, **data):
-        self.seq += 1
-        e = {"seq": self.seq, "t": round(time.time(), 2), "kind": kind, "by": by, **data}
+        if self.store is not None:
+            with self.store.tx() as db:
+                e = self.store.add_event(db, kind, by, self.scene, self.version, **data)
+            self.seq = e["seq"]
+        else:
+            self.seq += 1
+            e = {"seq": self.seq, "t": round(time.time(), 2), "kind": kind, "by": by, **data}
         self.events.append(e)
         del self.events[:-KEEP]
         return e
 
     def since(self, after=0):
         """The events after `after`, the users' positions and the whole shared state (small: a few hundred items)."""
-        first = self.events[0]["seq"] if self.events else self.seq + 1
+        if self.store is not None:  # the team's events of this scene too, in the database's order
+            evs = self.store.events(self.scene, after, KEEP + 1)
+            self.seq = max(self.seq, self.store.last_seq())
+            first = after + 1 if len(evs) <= KEEP else self.seq + 1
+            evs = evs[:KEEP]
+        else:
+            evs = [e for e in self.events if e["seq"] > after]
+            first = self.events[0]["seq"] if self.events else self.seq + 1
         now = time.time()
         return {"scene": self.scene, "version": self.version, "seq": self.seq,
                 "reset": after < first - 1,  # some events were dropped: rely on the state below
-                "events": [e for e in self.events if e["seq"] > after],
+                "events": evs,
                 "users": {u: dict(v, age_s=round(now - v["t"], 1)) for u, v in self.users.items()},
                 "blocks": self.blocks, "checked": self.checked, "areas_done": self.areas_done, "notes": self.notes,
                 "targets": {u: list(t) for u, t in self.targets.items()}, "rally": self.rally}

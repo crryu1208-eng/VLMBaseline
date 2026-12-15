@@ -21,7 +21,7 @@ Evacuation / casualty evacuation route ('가장 가까운 출구로 대피', '�
 
 Rally (재집결) at a set point ('재집결 지점은 로비로 하자', '어디서 모이는 게 좋아?', '재집결하자'):
 
-    rally_plan(idx, "로비", mode="set")      # remembers the rally point (idx.rally_at)
+    rally_plan(idx, "로비", mode="set")      # a proposal; apply_rally(idx, r) makes it the rally point (idx.rally_at)
     rally_plan(idx, None, mode="suggest")    # recommends one: no corridor, at least the median size, the smallest mean
                                              # walk from every place of the floor
     m = RallyMission(idx); m.start(pose)     # guided like an evacuation to the one point ('막혔어' detours)
@@ -36,14 +36,19 @@ On arrival the facts of the area are said from the map (exits, safety equipment,
 whose state needs an action); the user adds what differs ('특이사항 ...') or says '이상 없음'. The report (m.report()
 ['text']) is the map's facts with the user's notes, written by code.
 
-A blocked passage: the places within block_r m (walking) of the route point ahead_m in front of the user are
-closed; routes and the choice of goal then use the graph without them, for the rest of the mission.
+A blocked passage ('막혔어', SpatialIndex.report_block): the anchor is the place of the user's route ahead (or one edge
+off it) nearest the route point ahead_m in front of them; the open places within block_r m (walking) of it are closed
+in idx.blocks, the one block state of the map: every route (guidance, search, recon, evacuation, rally) avoids them
+until the block is cleared by id. When the block revision changes, a running mission re-plans on its next update if its route ahead
+is closed now (an evacuation also takes a nearer goal a clearing opened); a target with no way left is skipped
+('blocked'), an evacuation / rally with none ends with 'no way'.
 Several users on one map (demo server, demo/shared.py): a mission can take what the others did. SearchMission and
 ReconMission get skip(symbol or area) -> {'why': 'checked' | 'taken', 'by': user} or None: objects / areas the
 others already checked are left out at the start and skipped on the way, and ones another user is heading to now go
 last at the start and are skipped when reached in the order while still taken. EvacMission / RallyMission start with
-the blocks the others reported (blocks=[{'xy', 'places', 'by'}]) and take new ones while running (add_block): the
-route is re-planned only when it passed the block. ReconMission says the others' notes on arrival (notes_of(area)).
+the blocks the others reported (blocks=[{'xy', 'places', 'by'}], taken into idx.blocks unless already there) and take
+new ones while running (add_block): the route is re-planned only when it passed the block. ReconMission says the
+others' notes on arrival (notes_of(area)).
 Everything is code; no model call inside.
 """
 from __future__ import annotations
@@ -75,7 +80,7 @@ EXIT_LABELS = ("elevator", "glass door", "stairs", "staircase", "exit sign", "em
 EXIT_AREA = re.compile(r"출입구|로비|계단|엘리베이터|비상구|현관")
 EXIT_NAME = re.compile(r"엘리베이터|승강기|문|계단|출구|비상구|현관")  # an exit object's VLM name, when it has one
 RESULT_KO = {"found": "찾음", "not_found": "없음", "skipped": "건너뜀", "unconfirmed": "확인 안 함",
-             "by_other": "다른 사용자가 확인"}
+             "by_other": "다른 사용자가 확인", "blocked": "막혀 못 감"}
 from vlmbaseline.spatial.follow import _seg_near  # noqa: E402
 
 
@@ -159,7 +164,9 @@ def plan(idx, labels, area=None, pose=None, max_targets=20):
         return {"labels": labels, "error": "no object with these labels" + (" in this area" if aid is not None else "")}
     order, walk, _ = order_targets(idx, idx._pose_place(pose), objs)
     if not order:
-        return {"labels": labels, "error": "no reachable object with these labels"}
+        return {"labels": labels, "error": "no reachable object with these labels"
+                + (" (막힌 곳 때문에 갈 수 없습니다)" if idx.blocks.active() else "")}
+    cut = len(objs) - len(order)  # behind blocks (or off the graph)
     more = len(order) - max_targets
     order = order[:max_targets]
     r = {"mission": "search", "labels": labels, "count": len(order), "walking_m": round(walk, 1),
@@ -169,6 +176,9 @@ def plan(idx, labels, area=None, pose=None, max_targets=20):
         r["area"] = idx.s.areas[aid].get("이름") or aid
     if more > 0:
         r["warning"] = f"대상이 많아 가까운 {max_targets}곳만 수색합니다"
+    if cut and idx.blocks.active():
+        r["blocked"] = cut
+        r["warning"] = (r.get("warning", "") + f" 막힌 곳 때문에 갈 수 없는 {cut}곳은 뺐습니다").strip()
     return r
 
 
@@ -219,7 +229,12 @@ class SearchMission:
     def _go(self, pose, head="", started=False):
         o = self.order[self.i]
         self.f = Follower(self.idx, goal=o.symbol, **self.follow_kw)
-        st = self.f.start(pose)
+        try:
+            st = self.f.start(pose)
+        except ValueError:  # closed off by a block since the plan
+            self._record("blocked")
+            st = self._next(pose, " ".join(x for x in (head, f"{self._cur()}: 막힌 곳 때문에 갈 수 없어 건너뜁니다.") if x))
+            return dict(st, started=True) if started else st
         self.state = "going"
         lead = f"{self.i + 1}번째, " if len(self.order) > 1 else ""
         st["say"] = [" ".join(x for x in (head, lead + st["say"][0]) if x)]
@@ -279,6 +294,9 @@ class SearchMission:
         if self.state == "going":
             st = self.f.update(pose)
             self.reroutes += bool(st.get("rerouted"))
+            if st.get("no_way"):  # a block left no way to this target: the next one
+                self._record("blocked")
+                return self._next(pose, f"{self._cur()}: 막힌 곳 때문에 갈 수 없어 건너뜁니다.")
             if st["arrived"]:
                 self.state, self.at = "confirm", np.asarray(pose[:2], float)
                 st["say"] = st["say"] + ["보이면 '찾음', 없으면 '없음'이라고 말해 주세요."]
@@ -332,7 +350,8 @@ class SearchMission:
         if self.f is None:
             return {"arrived": self.arrived, "remaining_m": 0.0, "next": None, "route": [], "goal": self.name}
         return {"arrived": False, "remaining_m": 0.0 if self.state == "confirm" else None, "next": None,
-                "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line], "goal": self.f.name}
+                "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line], "goal": self.f.name,
+                "route_revision": self.f.route_revision}
 
     def _state(self, st, started=False, answer=None):
         st = dict(st)
@@ -357,29 +376,6 @@ def nav_half(m):
 
 
 # ================================================================ evacuation
-class Closed:
-    """The index with some places closed (a blocked passage): Dijkstra does not enter them; the rest is the index."""
-
-    def __init__(self, idx, closed=None):
-        self._idx, self.closed = idx, set(closed or ())
-
-    def __getattr__(self, k):
-        return getattr(self._idx, k)
-
-    def _dijkstra(self, src):
-        import heapq
-        dist, prev, pq = {src: 0.0}, {}, [(0.0, src)]
-        while pq:
-            d, u = heapq.heappop(pq)
-            if d > dist[u]:
-                continue
-            for v, w in self._idx.adj[u]:
-                if v not in self.closed and d + w < dist.get(v, 1e18):
-                    dist[v], prev[v] = d + w, u
-                    heapq.heappush(pq, (d + w, v))
-        return dist, prev
-
-
 def evac_goals(idx, goal=None):
     """Goals to evacuate to: [{'kind': 'object'|'area', 'ref': symbol|area id, 'name': ...}].
     goal None = the exits of the map; else labels / symbols / area names, comma-separated or a list."""
@@ -441,7 +437,7 @@ def evac_plan(idx, goal=None, pose=None):
     walks = sorted(((goal_walk(idx, dist, c), c) for c in goals), key=lambda t: t[0])
     walks = [(w, c) for w, c in walks if np.isfinite(w)]
     if not walks:
-        return {"error": "갈 수 있는 대피 지점이 없습니다"}
+        return {"error": "갈 수 있는 대피 지점이 없습니다" + (" (막힌 곳 때문에)" if idx.blocks.active() else "")}
     return {"mission": "evacuate", "goal": walks[0][1]["name"], "walking_m": round(float(walks[0][0]), 1),
             "others": [{"goal": c["name"], "walking_m": round(float(w), 1)} for w, c in walks[1:5]],
             "note": "the server now guides the user there; if the user says the way is blocked it re-plans"}
@@ -450,15 +446,15 @@ def evac_plan(idx, goal=None, pose=None):
 class EvacMission:
     KIND, WORD, START, OTHER = "evacuate", "대피", "가장 가까운 대피 지점으로 안내합니다.", True
 
-    def __init__(self, idx, goal=None, ahead_m=1.5, block_r=1.5, keep_m=0.9, blocks=None, **follow_kw):
+    def __init__(self, idx, goal=None, ahead_m=1.5, block_r=1.5, keep_m=0.9, blocks=None, user=None, **follow_kw):
         self.idx, self.goal_arg, self.ahead_m, self.block_r, self.keep_m = idx, goal, ahead_m, block_r, keep_m
         self.shared_blocks = list(blocks or [])  # reported by other users before this mission
-        self.view = Closed(idx)
+        self.user = user  # the reporter of this mission's blocks
         self.follow_kw = follow_kw
         self.arrived = False
         self.state = "planning"
         self.reroutes = 0  # off the route (Follower)
-        self.blocks = []  # {'xy', 'places', 't_s'} per '막혔어'
+        self.blocks = []  # the blocks this mission took: {'xy', 'places', 't_s', 'block_id'(, 'by')}
         self.dropped = []  # goals left out ('다른 출구')
         self.goal = None
         self.walked_m, self.last = 0.0, None
@@ -492,15 +488,12 @@ class EvacMission:
 
     def _plan(self, pose):
         """Nearest goal from this pose over the open graph and a new Follower to it; None when none is reachable."""
-        left = [c for c in self.goals if (c["kind"], c["ref"]) not in self.dropped]
-        src = self.idx._pose_place(pose)
-        c, w = nearest_goal(self.view, src, left)
+        c, w = nearest_goal(self.idx, self.idx._pose_place(pose), self._left())
         if c is None:
             return None
         self.goal, self.goal_m = c, float(w)
         kw = {"goal": c["ref"]} if c["kind"] == "object" else {"area": c["ref"]}
-        avoid = [(b["xy"], self.keep_m) for b in self.blocks]
-        self.f = Follower(self.view, **kw, avoid=avoid, **self.follow_kw)
+        self.f = Follower(self.idx, **kw, keep_m=self.keep_m, **self.follow_kw)
         self.name = f"{self.WORD}: {c['name']}"
         self.state = "going"
         return self.f.start(pose)
@@ -517,31 +510,30 @@ class EvacMission:
             txt += f", 막힌 곳 {len(self.blocks)}곳" + ("을 피했습니다" if avoided else "")
         return txt + "."
 
-    def _block(self, pose):
-        """Close the passage ahead on the route: the places within block_r (walking) of the route point ahead_m
-        in front of the user, except the user's own place."""
-        f = self.f
-        s = min(f.s + self.ahead_m, f.total)
-        k = int(np.clip(np.searchsorted(f.cum, s) - 1, 0, len(f.seg_len) - 1))
-        L = f.seg_len[k]
-        p = f.line[k] + (f.line[k + 1] - f.line[k]) * ((s - f.cum[k]) / L if L > 1e-9 else 0.0)
-        me = self.idx._pose_place(pose)
-        ids = [q for q in self.idx.adj if q not in self.view.closed and q != me]
-        c = np.array([self.idx.place[q].center[:2] for q in ids])
-        at = ids[int(np.linalg.norm(c - p, axis=1).argmin())]
-        d, _ = self.view._dijkstra(at)
-        shut = {q for q, w in d.items() if w <= self.block_r} - {me}
-        self.view.closed |= shut
-        self.blocks.append({"xy": [round(float(p[0]), 2), round(float(p[1]), 2)], "places": sorted(shut),
-                            "t_s": round(time.time() - self.t0, 1)})
+    def _left(self):
+        return [c for c in self.goals if (c["kind"], c["ref"]) not in self.dropped]
 
-    def _take_block(self, b, pose):
-        """A block another user reported: its places closed (not the one this user stands on)."""
-        me = self.idx._pose_place(pose) if pose is not None else None
-        shut = set(b.get("places", ())) - {me}
-        self.view.closed |= shut
-        self.blocks.append({"xy": list(b["xy"]), "places": sorted(shut), "by": b.get("by"),
-                            "t_s": round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0})
+    def _t(self):
+        return round(time.time() - self.t0, 1) if hasattr(self, "t0") else 0.0
+
+    def _block(self, pose):
+        """'막혔어': close the passage ahead on the route (SpatialIndex.report_block: anchored on the route ahead,
+        never on a place off it). False when no spot ahead could be closed."""
+        rec = self.idx.report_block(pose, ahead=self.f.ahead(self.ahead_m), block_r=self.block_r, reporter=self.user)
+        if "error" in rec:
+            return False
+        self.blocks.append({"xy": rec["xy"], "places": rec["places"], "t_s": self._t(), "block_id": rec["block_id"]})
+        return True
+
+    def _take_block(self, b, pose=None):
+        """A block another user reported: into idx.blocks unless it is there already (same id or same places)."""
+        rec = self.idx.blocks.records.get(b.get("block_id")) or self.idx.blocks.find(b.get("places", ())) or \
+            self.idx.blocks.add(b.get("places", ()), b.get("segment"), b.get("xy"), b.get("by"), b.get("t"),
+                                b.get("map_version", ""), b.get("block_id"))
+        if rec["status"] == "cleared":  # an old copy of a block cleared since
+            return
+        self.blocks.append({"xy": list(b.get("xy") or rec["xy"]), "places": rec["places"], "by": b.get("by"),
+                            "t_s": self._t(), "block_id": rec["block_id"]})
 
     def add_block(self, b, pose=None):
         """A block reported by another user while this mission runs: taken; re-planned (with the sentence) only when
@@ -553,10 +545,23 @@ class EvacMission:
         f = self.f
         k0 = int(np.clip(np.searchsorted(f.cum, f.s) - 1, 0, len(f.seg_len) - 1))
         near = any(_seg_near(f.line[k], f.line[k + 1], b["xy"], self.block_r) for k in range(k0, len(f.seg_len)))
-        if not near:
+        if not near and not f.blocked_ahead():
+            f.block_rev = self.idx.blocks.revision  # seen: the route stays
             return None
         who = f"{b['by']}님이 알린 " if b.get("by") else "다른 사용자가 알린 "
         return self._replan(pose, f"{who}막힌 곳을 피해 다시 안내합니다.")
+
+    def _blocks_changed(self, pose):
+        """The map's blocks changed (another user's report the server did not pass, a clearing): re-plan when the
+        route ahead is closed now or a goal nearer by 2 m opened; None when the route stays."""
+        f, rev = self.f, self.idx.blocks.revision
+        if f.blocked_ahead():
+            return self._replan(pose, "막힌 곳을 피해 다시 안내합니다.")
+        c, w = nearest_goal(self.idx, self.idx._pose_place(pose), self._left())
+        if c is not None and w < max(0.0, f.total - f.s) - 2.0:
+            return self._replan(pose, "막혔던 길이 열려 다시 안내합니다.")
+        f.block_rev = rev
+        return None
 
     def _replan(self, pose, head):
         old, old_left = self.goal, self.f.total - self.f.s if self.f else 0.0
@@ -579,8 +584,14 @@ class EvacMission:
         if self.last is not None:
             self.walked_m += float(np.hypot(pose[0] - self.last[0], pose[1] - self.last[1]))
         self.last = tuple(pose)
+        if self.f.block_rev != self.idx.blocks.revision:  # before the Follower: a nearer goal may be the way now
+            st = self._blocks_changed(pose)
+            if st is not None:
+                return st
         st = self.f.update(pose)
         self.reroutes += bool(st.get("rerouted"))
+        if st.get("no_way"):  # the Follower found no way to this goal (off the route): another goal, or no way
+            return self._replan(pose, "막힌 곳 때문에 다시 안내합니다.")
         if st["arrived"]:
             arr = st["say"][-1] if st["say"] else ""
             out = self._finish("done", f"{arr} {self.WORD} 안내를 마칩니다. {self._summary()}".strip())
@@ -603,7 +614,9 @@ class EvacMission:
         if "?" in text:
             return None
         if BLOCKED.fullmatch(n):
-            self._block(pose)
+            if not self._block(pose):
+                txt = "막힌 곳의 위치를 정하지 못했습니다. 막힌 곳 바로 앞에서 다시 말해 주세요."
+                return self._state({"say": [txt], **self._route()}, answer=txt)
             return self._replan(pose, "막힌 곳을 피해 다시 안내합니다.")
         if OTHER_GOAL.fullmatch(n) and self.OTHER:
             self.dropped.append((self.goal["kind"], self.goal["ref"]))
@@ -615,7 +628,8 @@ class EvacMission:
         if self.f is None:
             return {"arrived": self.arrived, "remaining_m": 0.0, "next": None, "route": [], "goal": self.name}
         return {"arrived": False, "remaining_m": round(max(0.0, self.f.total - self.f.s), 1), "next": None,
-                "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line], "goal": self.f.name}
+                "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line], "goal": self.f.name,
+                "route_revision": self.f.route_revision}
 
     def _state(self, st, started=False, answer=None):
         st = dict(st)
@@ -697,9 +711,9 @@ def recon_areas(idx, areas=None, max_areas=15):
 def order_areas(idx, src, aids):
     """Visiting order of areas: each by its place nearest the area's middle, ordered like the search targets."""
     from types import SimpleNamespace
-    reps = []
+    reps, closed = [], idx.blocks.closed_places()
     for aid in aids:
-        ps = [p for p in idx.s.areas[aid].get("places", []) if p in idx.adj]
+        ps = [p for p in idx.s.areas[aid].get("places", []) if p in idx.adj and p not in closed]
         if not ps:
             continue
         c = np.mean([idx.place[p].center[:2] for p in ps], axis=0)
@@ -728,7 +742,7 @@ def recon_plan(idx, areas=None, pose=None):
 
 class ReconMission:
     RESULT_KO = {"ok": "이상 없음", "note": "특이사항", "skipped": "건너뜀", "unconfirmed": "확인 안 함",
-                 "by_other": "다른 사용자가 확인"}
+                 "by_other": "다른 사용자가 확인", "blocked": "막혀 못 감"}
 
     def __init__(self, idx, areas=None, leave_m=6.0, skip=None, notes_of=None, **follow_kw):
         self.idx, self.areas_arg, self.leave_m, self.follow_kw = idx, areas, leave_m, follow_kw
@@ -775,7 +789,13 @@ class ReconMission:
             st = self._arrive(pose, [" ".join(x for x in (head, f"{lead}{self._cur()}입니다.") if x)])
             return self._state(st, started=started)
         self.f = Follower(self.idx, area=aid, **self.follow_kw)
-        st = self.f.start(pose)
+        try:
+            st = self.f.start(pose)
+        except ValueError:  # closed off by a block since the plan
+            self.cur_notes = []
+            self._record("blocked")
+            st = self._next(pose, " ".join(x for x in (head, f"{self._cur()}: 막힌 곳 때문에 갈 수 없어 건너뜁니다.") if x))
+            return dict(st, started=True) if started else st
         self.state = "going"
         st["say"] = [" ".join(x for x in (head, lead + st["say"][0]) if x)]
         return self._state(st, started=started)
@@ -791,10 +811,11 @@ class ReconMission:
         return {"say": say, "arrived": False, "remaining_m": 0.0, "next": None, **self._route()}
 
     def _record(self, result, by=None):
+        visit = result  # what was done there; 'note' below only says notes were left (6.4: a note is not a visit)
         if getattr(self, "cur_notes", None) and result in ("ok", "skipped", "unconfirmed"):
             result = "note"
         f = self.facts[self.order[self.i]]
-        self.results.append({"area": f["area"], "name": f["name"], "result": result,
+        self.results.append({"area": f["area"], "name": f["name"], "result": result, "visit": visit,
                              "notes": list(getattr(self, "cur_notes", []) if result != "by_other" else []),
                              "t_s": round(time.time() - self.t0, 1), **({"by": by} if by else {})})
 
@@ -846,6 +867,10 @@ class ReconMission:
         if self.state == "going":
             st = self.f.update(pose)
             self.reroutes += bool(st.get("rerouted"))
+            if st.get("no_way"):  # a block left no way to this area: the next one
+                self.cur_notes = []
+                self._record("blocked")
+                return self._next(pose, f"{self._cur()}: 막힌 곳 때문에 갈 수 없어 건너뜁니다.")
             if st["arrived"]:
                 return self._state(self._arrive(pose, st["say"]))
             return self._state(st)
@@ -892,7 +917,7 @@ class ReconMission:
             return {"arrived": self.arrived, "remaining_m": 0.0, "next": None, "route": [], "goal": self.name}
         return {"arrived": False, "remaining_m": 0.0 if self.state == "confirm" else round(max(0.0, self.f.total - self.f.s), 1),
                 "next": None, "route": [[round(float(x), 2), round(float(y), 2)] for x, y in self.f.line],
-                "goal": self.f.name}
+                "goal": self.f.name, "route_revision": self.f.route_revision}
 
     def _state(self, st, started=False, answer=None):
         st = dict(st)
@@ -923,8 +948,9 @@ class ReconMission:
 
 # ================================================================ rally
 def _multi_dijkstra(idx, srcs):
-    """Walking m from the nearest of several places to every place."""
+    """Walking m from the nearest of several places to every place (over the open places, as _dijkstra)."""
     import heapq
+    closed = idx.blocks.closed_places()
     dist = {p: 0.0 for p in srcs}
     pq = [(0.0, p) for p in srcs]
     while pq:
@@ -932,7 +958,7 @@ def _multi_dijkstra(idx, srcs):
         if d > dist[u]:
             continue
         for v, w in idx.adj[u]:
-            if d + w < dist.get(v, 1e18):
+            if v not in closed and d + w < dist.get(v, 1e18):
                 dist[v] = d + w
                 heapq.heappush(pq, (d + w, v))
     return dist
@@ -1006,9 +1032,11 @@ def _from_here(idx, goal, pose, lead):
 
 
 def rally_plan(idx, point=None, mode="go", pose=None):
-    """What the rally tool returns. mode 'suggest': recommend rally areas (and keep the best as the rally point when
-    none is set); 'set': remember the point; 'go': guide there (the point given, else the one set, else the best
-    recommended). The answer sentence is in 'summary'."""
+    """What the rally tool returns; it changes nothing (design 3rd draft 2.1: a tool recommends or proposes, the
+    server confirms). mode 'suggest': recommend rally areas; 'set': a proposal {'kind': 'rally_set', 'goal'} that the
+    server confirms (the leader's) and then applies with apply_rally; 'go': guide to the point given, else the one set,
+    else the best recommended (a place given or recommended is a goal for this user, not the team's rally point).
+    The answer sentence is in 'summary'; 'goal_ref' is the goal for RallyMission."""
     pose = pose or idx.pose
     cur = getattr(idx, "rally_at", None)
     if mode == "suggest":
@@ -1022,31 +1050,31 @@ def rally_plan(idx, point=None, mode="go", pose=None):
         if len(good) > 1:
             txt += " 다음 후보는 " + ", ".join(f"{r['name']}(평균 {r['mean_m']:g} m)" for r in good[1:]) + "입니다."
         if cur is None:
-            idx.rally_at = {"kind": "area", "ref": b["area"], "name": b["name"]}
-            txt += f" {josa(b['name'], ('을', '를'))} 재집결 지점으로 정해 두었습니다."
+            txt += " 아직 정해 둔 재집결 지점은 없습니다."
         elif cur["name"] != b["name"]:
             txt += f" 지금 정해 둔 재집결 지점은 {cur['name']}입니다."
-        txt += _from_here(idx, idx.rally_at, pose, f"지금 위치에서 {idx.rally_at['name']}까지 ")
-        return {"mode": "suggest", "suggest": good, "rally_point": idx.rally_at["name"], "summary": txt}
+        best = {"kind": "area", "ref": b["area"], "name": b["name"]}
+        txt += _from_here(idx, best, pose, f"지금 위치에서 {b['name']}까지 ")
+        return {"mode": "suggest", "suggest": good, "rally_point": cur and cur["name"], "summary": txt}
     if mode == "set":
         if point in (None, ""):
             return {"error": "어디를 재집결 지점으로 할지 사용자에게 물어보세요."}
-        idx.rally_at = _rally_goal(idx, point, pose)
-        txt = f"재집결 지점을 {josa(idx.rally_at['name'], ('으로', '로'))} 정했습니다."
-        txt += _from_here(idx, idx.rally_at, pose, "지금 위치에서 ")
-        return {"mode": "set", "rally_point": idx.rally_at["name"], "summary": txt}
+        g = _rally_goal(idx, point, pose)
+        txt = f"재집결 지점을 {josa(g['name'], ('으로', '로'))} 정합니다."
+        txt += _from_here(idx, g, pose, "지금 위치에서 ")
+        return {"mode": "set", "rally_point": g["name"], "proposal": {"kind": "rally_set", "goal": g}, "summary": txt}
     if pose is None:
         return {"error": "현재 위치를 모릅니다. 사용자에게 어디에 있는지 물어보세요."}
     if point not in (None, ""):
-        idx.rally_at, how = _rally_goal(idx, point, pose), "given"
+        g, how = _rally_goal(idx, point, pose), "given"
     elif cur is not None:
-        how = "set"
+        g, how = cur, "set"
     else:
-        r = rally_plan(idx, None, "suggest", pose)
-        if "error" in r:
-            return r
-        how = "suggested"
-    g = idx.rally_at
+        rank = rally_rank(idx)
+        if not rank:
+            return {"error": "구역 정보가 없어 재집결 지점을 정할 수 없습니다. 모일 곳을 말해 주세요."}
+        b = ([r for r in rank if r["ok"]] or rank)[0]
+        g, how = {"kind": "area", "ref": b["area"], "name": b["name"]}, "suggested"
     w = _walk_to(idx, g, pose)
     if w is None:
         return {"error": f"지금 위치에서 {g['name']}까지 갈 수 있는 길이 없습니다"}
@@ -1054,18 +1082,29 @@ def rally_plan(idx, point=None, mode="go", pose=None):
         txt = f"이미 재집결 지점인 {g['name']}에 있습니다."
     else:
         why = {"given": "", "set": " 정해 둔 재집결 지점입니다.",
-               "suggested": " 정해 둔 곳이 없어 층 어디서나 걸어오기 가까운 곳으로 정했습니다."}[how]
+               "suggested": " 정해 둔 곳이 없어 층 어디서나 걸어오기 가까운 곳으로 안내합니다."}[how]
         txt = f"재집결 지점 {josa(g['name'], ('으로', '로'))} 이동합니다. 걷는 거리는 약 {w:g} m입니다.{why}"
-    return {"mission": "rally", "mode": "go", "goal": g["name"], "walking_m": w, "chosen_by": how, "summary": txt,
-            "note": "the server now guides the user there; if the user says the way is blocked it re-plans"}
+    return {"mission": "rally", "mode": "go", "goal": g["name"], "goal_ref": g, "walking_m": w, "chosen_by": how,
+            "summary": txt, "note": "the server now guides the user there; if the user says the way is blocked it re-plans"}
+
+
+def apply_rally(idx, result):
+    """Make a confirmed rally_set proposal the rally point of this map (the server calls it after the check)."""
+    idx.rally_at = dict(result["proposal"]["goal"])
+    return idx.rally_at
 
 
 class RallyMission(EvacMission):
-    """Guidance to the rally point (idx.rally_at), with the detours of the evacuation; no other goal to switch to."""
+    """Guidance to the rally point (goal_ref of the rally tool, else idx.rally_at), with the detours of the
+    evacuation; no other goal to switch to."""
     KIND, WORD, OTHER = "rally", "재집결", False
 
+    def __init__(self, idx, *a, goal_ref=None, **kw):
+        self.goal_ref = goal_ref
+        super().__init__(idx, *a, **kw)
+
     def _goals(self):
-        g = getattr(self.idx, "rally_at", None)
+        g = getattr(self, "goal_ref", None) or getattr(self.idx, "rally_at", None)
         return [g] if g else []
 
     def _start_say(self):

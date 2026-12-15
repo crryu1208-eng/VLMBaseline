@@ -64,8 +64,9 @@ def check_suggest(idx):
     idx.rally_at = None
     r = M.rally_plan(idx, None, "suggest")
     top = abs(mine[want]["mean"] - mine[[x["area"] for x in rank][0]]["mean"]) <= 0.051
-    out = dict(areas=len(mine), ok_areas=len(ok), recommended=r["rally_point"], want=idx.s.areas[want].get("이름"),
-               suggest=same and top and r["rally_point"] == rank[0]["name"], summary=r["summary"])
+    first = r["suggest"][0]["name"]  # a recommendation sets nothing (rally_point stays None)
+    out = dict(areas=len(mine), ok_areas=len(ok), recommended=first, want=idx.s.areas[want].get("이름"),
+               suggest=same and top and first == rank[0]["name"], summary=r["summary"])
     idx.rally_at = None
     return out
 
@@ -91,10 +92,11 @@ def executor(idx, name, rng, nrng, n):
     while len(rows) < n and t < 20 * n:
         t += 1
         idx.rally_at = None
+        idx.blocks.reset()  # each trial on the open map
         pose = nav.pose_from_T(rng.choice(idx.s.keyframes).world_T_sensor)
         point = KO[rng.choice(labels)] if (t % 3 == 0 and labels) else rng.choice(named)
         try:
-            M.rally_plan(idx, point, "set", pose)
+            M.apply_rally(idx, M.rally_plan(idx, point, "set", pose))  # the server's confirmation, here at once
         except (KeyError, ValueError):
             continue
         g = dict(idx.rally_at)
@@ -120,7 +122,7 @@ def executor(idx, name, rng, nrng, n):
                 a, b = said_at
                 for p in walked:
                     xy = np.asarray(p[:2])
-                    if np.linalg.norm(xy - a) <= 1.5 or idx._pose_place(p) not in m.view.closed:
+                    if np.linalg.norm(xy - a) <= 1.5 or idx._pose_place(p) not in idx.blocks.closed_places():
                         continue
                     v = b - a
                     if np.linalg.norm(v) > 1e-6 and np.dot(xy - a, v) / np.dot(v, v) > 1.0:
@@ -128,7 +130,7 @@ def executor(idx, name, rng, nrng, n):
                         past_m = min(past_m, float(np.linalg.norm(xy - b)))
         no_way_ok = None
         if m.state == "no_way":
-            no_way_ok = M.nearest_goal(m.view, idx._pose_place(pose), [g])[0] is None
+            no_way_ok = M.nearest_goal(idx, idx._pose_place(pose), [g])[0] is None
         arrived = (m.state == "done" and at_point(idx, g, pose)) or bool(no_way_ok) or \
             (what == "cancel" and m.state == "cancelled")
         gxy = idx.obj[g["ref"]].center[:2] if g["kind"] == "object" else None
@@ -166,6 +168,7 @@ def with_model(idx, name, agent, rng, n):
     rows = []
     for q, want in commands(idx, rng, n):
         idx.rally_at = None
+        idx.blocks.reset()  # each trial on the open map
         pose = nav.pose_from_T(rng.choice(idx.s.keyframes).world_T_sensor)
         ans, tr = agent.ask(q, pose=pose)
         calls = [t for t in tr if t["tool"] == "rally"]

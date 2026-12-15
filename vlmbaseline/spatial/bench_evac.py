@@ -52,7 +52,7 @@ def goal_sets(idx, rng):
 def check_nearest(idx, m, pose):
     """The mission's goal is the nearest reachable one over the open graph (ties within 0.05 m are fine)."""
     left = [c for c in m.goals if (c["kind"], c["ref"]) not in m.dropped]
-    dist, _ = m.view._dijkstra(idx._pose_place(pose))
+    dist, _ = idx._dijkstra(idx._pose_place(pose))
     w = [M.goal_walk(idx, dist, c) for c in left]
     best = min(w, default=np.inf)
     if not np.isfinite(best):
@@ -84,6 +84,7 @@ def executor(idx, name, rng, nrng, n):
         t += 1
         goal = goal_sets(idx, rng)
         pose = nav.pose_from_T(rng.choice(kfs).world_T_sensor)
+        idx.blocks.reset()  # each trial on the open map
         m = M.EvacMission(idx, goal)
         try:
             st = m.start(pose)
@@ -116,7 +117,7 @@ def executor(idx, name, rng, nrng, n):
             if said_at:
                 for p in walked:
                     xy = np.asarray(p[:2])
-                    if min(np.linalg.norm(xy - a) for a, _ in said_at) <= 1.5 or idx._pose_place(p) not in m.view.closed:
+                    if min(np.linalg.norm(xy - a) for a, _ in said_at) <= 1.5 or idx._pose_place(p) not in idx.blocks.closed_places():
                         continue
                     touched = False
                     for a, b in said_at:  # past the block point, along the way the user was going
@@ -136,7 +137,7 @@ def executor(idx, name, rng, nrng, n):
         no_way_ok = None
         if m.state == "no_way":
             left = [c for c in m.goals if (c["kind"], c["ref"]) not in m.dropped]
-            no_way_ok = M.nearest_goal(m.view, idx._pose_place(pose), left)[0] is None
+            no_way_ok = M.nearest_goal(idx, idx._pose_place(pose), left)[0] is None
         rows.append(dict(scene=name, goal=goal, what=what, events=events, state=m.state, nearest=all(nearest),
                          arrived=(m.state == "done" and err is not None and err <= 2.5) or bool(no_way_ok),
                          arr_err=err, no_way_ok=no_way_ok, avoided=avoided, touched=touched, past_block_m=past_m, reroutes=m.reroutes,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import heapq
 import re
+import time
 from collections import Counter, defaultdict
 
 import numpy as np
@@ -57,6 +58,69 @@ def action_of(o):
         act = (act + "; " if act else "") + (v.get("점검_이유") or "점검")
     return act
 SKIP_LANDMARK = {"book", "paper", "sticky note", "document", "folder", "ceiling light"}
+NO_WAY = "막힌 곳 때문에 갈 수 있는 길이 없습니다"
+
+
+class Blocks:
+    """Blocked passages of one map ('막혔어'), shared by every route computation: SpatialIndex._dijkstra does not
+    enter their places, so guidance, search, recon, evacuation, rally and going to another user all avoid them.
+
+    A record: block_id, map_version (as given by the caller), places (closed place ids), segment (the two end xy of
+    the blocked stretch, to find it again on another map), xy (the point it was reported at), reporter, t_obs,
+    status ('active' | 'recheck' | 'cleared'), revision (the revision of its last change). Every change bumps
+    revision; Followers and missions compare it to re-plan. 'recheck' (not confirmed for long) still closes: a block
+    ends only when cleared by id (re-check on site, or the leader), and no record is deleted."""
+
+    def __init__(self):
+        self.records, self.revision, self._n, self._closed = {}, 0, 0, (-1, frozenset())
+
+    def add(self, places, segment=None, xy=None, reporter=None, t_obs=None, map_version="", block_id=None):
+        """A new block; the same block_id again (a resent report) returns the record as it is."""
+        if block_id is not None and block_id in self.records:
+            return self.records[block_id]
+        self._n += 1
+        self.revision += 1
+        bid = block_id if block_id is not None else f"B{self._n}"
+        r2 = lambda v: [round(float(v[0]), 2), round(float(v[1]), 2)]
+        rec = {"block_id": bid, "map_version": map_version or "", "places": sorted(places),
+               "segment": [r2(v) for v in segment] if segment is not None else None,
+               "xy": r2(xy) if xy is not None else None, "reporter": reporter,
+               "t_obs": float(t_obs) if t_obs is not None else time.time(), "status": "active",
+               "revision": self.revision}
+        self.records[bid] = rec
+        return rec
+
+    def set_status(self, block_id, status, by=None):
+        """'cleared' (open again), 'recheck' (still closed, needs a look) or 'active'; KeyError for an unknown id."""
+        if status not in ("active", "recheck", "cleared"):
+            raise ValueError("status must be active, recheck or cleared")
+        rec = self.records[block_id]
+        if rec["status"] != status:
+            self.revision += 1
+            rec.update(status=status, revision=self.revision, **({"by": by} if by else {}))
+        return rec
+
+    def clear(self, block_id, by=None):
+        return self.set_status(block_id, "cleared", by)
+
+    def reset(self):
+        """Forget every block (benchmarks and tests between trials; in the field a block is cleared by id)."""
+        self.records = {}
+        self.revision += 1
+
+    def active(self):
+        return [r for r in self.records.values() if r["status"] != "cleared"]
+
+    def closed_places(self):
+        if self._closed[0] != self.revision:
+            self._closed = (self.revision, frozenset(p for r in self.active() for p in r["places"]))
+        return self._closed[1]
+
+    def find(self, places):
+        """The latest record with exactly these places, cleared ones too, or None (a block passed around without
+        its id: a cleared one must not come back from an old copy)."""
+        ps = sorted(places)
+        return next((r for r in reversed(list(self.records.values())) if r["places"] == ps), None)
 
 
 class SpatialIndex:
@@ -79,6 +143,7 @@ class SpatialIndex:
         self.area_of = {p: a for a, r in scene.areas.items() for p in r.get("places", [])}
         self.pose = None  # (x, y, yaw) of the user, set by set_pose(); enables around_me / guide_me
         self.rally_at = None  # the rally point set in the conversation (mission.rally_plan): {'kind', 'ref', 'name'}
+        self.blocks = Blocks()  # blocked passages: no route enters their places
 
     def set_pose(self, x, y, yaw):
         """User position (m, world) and heading (radians from the world x axis)."""
@@ -114,14 +179,17 @@ class SpatialIndex:
             r["dist_m"] = round(float(np.linalg.norm(o.center[:2] - ref.center[:2])), 2)
         return r
 
-    def _dijkstra(self, src):
+    def _dijkstra(self, src, closed=None):
+        """Walking m and predecessors from place src over the open places: the places of the blocks (or of closed,
+        () = ignore the blocks) are never entered; src itself always is (the user may stand in one)."""
+        closed = self.blocks.closed_places() if closed is None else closed
         dist, prev, pq = {src: 0.0}, {}, [(0.0, src)]
         while pq:
             d, u = heapq.heappop(pq)
             if d > dist[u]:
                 continue
             for v, w in self.adj[u]:
-                if d + w < dist.get(v, 1e18):
+                if v not in closed and d + w < dist.get(v, 1e18):
                     dist[v], prev[v] = d + w, u
                     heapq.heappush(pq, (d + w, v))
         return dist, prev
@@ -132,6 +200,45 @@ class SpatialIndex:
             u = prev[u]
             path.append(u)
         return path[::-1]
+
+    def _no_way(self, src, place, **out):
+        """A goal place not reached from src: 'blocked' when the blocks are why (the place is closed, or it is
+        reached when they are ignored); never a route through them."""
+        blocked = place in self.blocks.closed_places() or place in self._dijkstra(src, closed=())[0]
+        return {**out, "reachable": False, **({"blocked": True, "error": NO_WAY} if blocked else {})}
+
+    def report_block(self, pose, ahead=None, block_r=1.5, near_m=1.5, reporter=None, map_version="", t_obs=None):
+        """'막혔어' from a user: close the blocked passage and return its record, or {'error'} when the spot cannot be
+        placed. ahead = (point, places): the route point the user means (a little ahead of them) and the places of
+        their route still ahead, in order (Follower.ahead). The anchor is the place nearest the point among the route
+        places and their neighbours (one graph edge), never one elsewhere: the nearest place overall can be a
+        passage behind a wall. Without a route the anchor
+        is the place nearest the user, only within near_m (no guessing a direction). Closed: the open places within
+        block_r m walking of the anchor, except the user's own place when the block is ahead on a route."""
+        x, y = float(pose[0]), float(pose[1])
+        me, closed = self._pose_place(pose), self.blocks.closed_places()
+        if ahead is not None:
+            point, places = ahead
+            # the route places and their graph neighbours (an edge is open floor, never through a wall): in a wide
+            # corridor the straightened route the user walks runs between rows of places
+            cand = list(dict.fromkeys(list(places) + [v for q in places for v, _ in self.adj[q]]))
+            cand = [q for q in cand if q != me and q not in closed]
+            if not cand:
+                return {"error": "경로 앞에 막을 곳이 없습니다"}
+            at = min(cand, key=lambda q: float(np.linalg.norm(self.place[q].center[:2] - point)))
+        else:
+            ids = [q for q in self.adj if q not in closed]
+            c = np.array([self.place[q].center[:2] for q in ids])
+            d = np.linalg.norm(c - [x, y], axis=1)
+            if not ids or d.min() > near_m:
+                return {"error": "막힌 곳의 위치를 정할 수 없습니다. 안내를 받는 중에 말하거나 막힌 곳 바로 앞에서 말해 주세요."}
+            at, point = ids[int(d.argmin())], None
+        d, _ = self._dijkstra(at)
+        shut = {q for q, w in d.items() if w <= block_r} - ({me} if ahead is not None else set())
+        on_route = [q for q in (places if ahead is not None else []) if q in shut] or [at]
+        seg = [self.place[on_route[0]].center[:2], self.place[on_route[-1]].center[:2]]
+        return self.blocks.add(shut, seg, point if point is not None else self.place[at].center[:2], reporter,
+                               t_obs, map_version)
 
     def _pose_place(self, pose=None):
         """Graph place closest to the user (or to pose; only places with edges, so routes exist)."""
@@ -283,7 +390,7 @@ class SpatialIndex:
         a, b = self._o(start), self._o(goal)
         dist, prev = self._dijkstra(a.place)
         if b.place not in dist:
-            return {"start": start, "goal": goal, "reachable": False}
+            return self._no_way(a.place, b.place, start=start, goal=goal)
         path, u = [b.place], b.place
         while u != a.place:
             u = prev[u]
@@ -396,12 +503,15 @@ class SpatialIndex:
         elif label:
             cand = [c for c in self._match(label) if c.place in dist]
             if not cand:
+                full = self._dijkstra(src, closed=())[0] if self.blocks.active() else {}
+                if any(c.place in full for c in self._match(label)):  # there were some, before the blocks
+                    return {"label": label, "reachable": False, "blocked": True, "error": NO_WAY}
                 return {"label": label, "error": "no reachable object with this label"}
             o = min(cand, key=lambda c: dist[c.place])
         else:
             raise ValueError("label or goal is needed")
         if o.place not in dist:
-            return {"goal": o.symbol, "reachable": False}
+            return self._no_way(src, o.place, goal=o.symbol)
         x, y, yaw = self.pose
         path = self._path(prev, src, o.place)
         pts = np.vstack([[x, y]] + [self.place[p].center[:2] for p in path] + [o.center[:2]])
@@ -498,7 +608,7 @@ class SpatialIndex:
         """The place of an area closest by walking (from a Dijkstra result)."""
         ps = [p for p in self.s.areas[aid].get("places", []) if p in dist]
         if not ps:
-            raise ValueError("구역에 갈 수 없습니다")
+            raise ValueError("구역에 갈 수 없습니다" + (" (막힌 곳이 있습니다)" if self.blocks.active() else ""))
         return min(ps, key=dist.get)
 
     def call(self, name, args):

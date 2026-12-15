@@ -77,13 +77,32 @@ A localization far from where odometry carries the user (a look-alike aisle) is 
 marked uncertain ('위치 확인 중') and the guidance waits (vlmbaseline/live/posecore.py); so is a pose carried by
 odometry after odometry was lost, until the map matches again.
 
+Fixed rules (vlmbaseline/spatial/rules.py) answer set commands (evacuate, rally, search, recon) and a few pose
+questions ('거기까지 어떻게 가?', '여기서 가장 가까운 X까지 어떻게 가?') before the model is asked; `VLM_RULES=0` turns them off.
+The agent benches with a model served by vLLM: `scripts/bench_vllm.sh [served] [processor] [out_dir]`, or with
+transformers `scripts/bench_agent.sh <model> <out_dir> [bench ...]`; `python -m vlmbaseline.bench.agent_score <out_dir>...`
+prints the table of docs/bench_2026-12-02_small_models.md.
+
+Several users on one map (docs/design_multiuser_server.md, stage 2): each user has an executor (guidance, mission,
+announcement queue; vlmbaseline/demo/executor.py) and the server keeps the shared side in one SQLite file (`--state`):
+users and devices, assignments with revision and expiry, observations and facts, rally point and blocks, which only
+the leader sets or clears. Writes carry a `req_id` and are done at most once. On the field network:
+
+    python -m vlmbaseline.demo.server --host 0.0.0.0 --team-code <code> --state outputs/team.sqlite
+    # POST /api/join {name, role, team_code} -> token; /api/report, /api/assign, /api/command ... (api_version 1)
+    # the page: http://<server>:8765/?scene=lab_03&live=1&token=<token>; the camera bridge reads VLM_TOKEN
+
+Without `--team-code` the team is open (the laptop demo as before) and only this computer may connect.
+
 In code: `Agent(proc, model, SpatialIndex(scene)).ask("여기서 가장 가까운 화분까지 어떻게 가?", pose=(x, y, yaw))`;
 without `pose`, guidance needs a start object named in the question.
 
 Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [docs/bench_2026-11-24_lab_merge.md](docs/bench_2026-11-24_lab_merge.md),
 [docs/bench_2026-11-27_odometry.md](docs/bench_2026-11-27_odometry.md) (round corridor, odometry settings);
 missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search), [docs/bench_2026-11-30_evac.md](docs/bench_2026-11-30_evac.md) (evacuation route with detour), [docs/bench_2026-12-01_recon.md](docs/bench_2026-12-01_recon.md) (area reconnaissance report), [docs/bench_2026-12-01_exits.md](docs/bench_2026-12-01_exits.md) (entrances and passages), [docs/bench_2026-12-01_rally.md](docs/bench_2026-12-01_rally.md) (rally point);
-unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (what the map does not have).
+unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (what the map does not have);
+small models and rules: [docs/bench_2026-12-02_small_models.md](docs/bench_2026-12-02_small_models.md);
+several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md).
 
 ## Licenses
 

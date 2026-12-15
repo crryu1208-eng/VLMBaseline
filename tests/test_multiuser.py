@@ -69,7 +69,7 @@ def kf(idx, i):
 
 
 def said(d, user):
-    return [t for _, t in d.live.get((LAB, user), {}).get("say", [])]
+    return [x[1] for x in d.live.get((LAB, user), {}).get("say", [])]
 
 
 def walk(d, user, until):
@@ -211,3 +211,24 @@ def test_one_order_for_every_page(idx):
     later = d.shared_get(LAB, seqs[1])
     assert [e["seq"] for e in later["events"]] == seqs[2:] and not later["reset"]
     assert set(a["users"]) == {"A", "B"} and a["version"] == "test"
+
+
+def test_recon_notes_alone_do_not_finish_an_area(idx):
+    """6.4: an area left with a note and skipped is not reconnoitred: the others still go there; the team side keeps
+    the skip as progress of the assignment and the note as an observation."""
+    d = demo(idx)
+    p = kf(idx, 100)
+    d.ask(LAB, "이 층 정찰해 줘", p, user="A")
+    mA = d.follow[(LAB, "A")]
+    first = mA.order[0]
+    if mA.state != "confirm":
+        walk(d, "A", lambda m: m.state == "confirm")
+    d.ask(LAB, "특이사항 문이 잠겨 있음", None, user="A")
+    d.ask(LAB, "다음", None, user="A")
+    sh = d.shared[LAB]
+    assert mA.results[0]["result"] == "note" and mA.results[0]["visit"] == "skipped"
+    assert first not in sh.areas_done and [n["text"] for n in sh.notes[first]] == ["문이 잠겨 있음"]
+    d.ask(LAB, "이 층 정찰해 줘", p, user="B")
+    assert first in d.follow[(LAB, "B")].order
+    obs = d.team.observations(LAB, f"area:{first}")
+    assert [o["result"] for o in obs] == ["skipped"] and obs[0]["text"] == "문이 잠겨 있음" and obs[0]["applied"]
