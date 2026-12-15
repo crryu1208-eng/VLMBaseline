@@ -10,6 +10,7 @@ import re
 
 import torch
 
+from vlmbaseline.spatial import rules
 from vlmbaseline.spatial.follow import josa
 from vlmbaseline.spatial.names import KO
 from vlmbaseline.spatial.tools import POSE_TOOLS, TOOLS, SpatialIndex
@@ -157,6 +158,9 @@ class Agent:
             not (past and DEIXIS.search(question) and self._labels_in(past[-1]["q"], asked_areas))
         here = here_area if here_area is not None else (self.idx.area_of.get(self.idx._pose_place(pose))
                                                         if pose is not None and self.idx.s.areas else None)
+        ruled = self._by_rule(question, pose, past, asked_areas)
+        if ruled is not None:
+            return ruled
         msgs.append({"role": "user", "content": [{"type": "text", "text": said}]})
         if not (past and DEIXIS.search(question)):
             none = self._absent(question, asked_areas)
@@ -266,6 +270,36 @@ class Agent:
                          no_tools=True)
         text = re.sub(r"<tool_call>.*", "", text, flags=re.S).strip() or "도구 결과로 답을 만들지 못했습니다. 다시 물어봐 주세요."
         return self._mission_answer(self._with_related(text, trace), trace), trace
+
+    def _by_rule(self, question, pose, past, asked_areas):
+        """(answer, trace) when a fixed rule takes the question (spatial/rules.py), the tool run and the answer written
+        by code; None when no rule takes it or its tool failed (then the model answers)."""
+        r = rules.match(self.idx, question, pose, past, asked_areas)
+        if r is None:
+            return None
+        args = r.args
+        if r.tool == "search_mission":
+            args = self._mission_args(question, {}, asked_areas)
+            if not args.get("labels"):
+                return None
+        elif r.tool == "evacuate":
+            args = self._evac_args(question, {}, asked_areas)
+        elif r.tool == "rally":
+            args = self._rally_args(question, {}, asked_areas)
+        res = self.idx.call(r.tool, args)
+        tool = "nearest_me" if r.name == "nearest_here" else r.tool  # an answer, not guidance to start
+        trace = [{"tool": tool, "args": args, "result": res, "rule": r.name}]
+        if isinstance(res, dict) and "error" in res:
+            if r.name == "nearest_here" and str(res["error"]).startswith("no reachable"):
+                return rules.nearest_text(res, args["label"]), trace
+            if r.tool == "rally" and re.search(r"[가-힣]", str(res["error"])):
+                return str(res["error"]), trace  # '어디를 재집결 지점으로 할지 ...': the question back to the user
+            return None
+        if r.name == "nearest_here":
+            return rules.nearest_text(res, args["label"]), trace
+        if r.tool == "guide_me":
+            return rules.guide_text(res), trace
+        return self._mission_answer("", trace), trace
 
     def _mission_args(self, question, args, asked_areas):
         """search_mission as the question says it: the labels whose Korean names are in the question ('책장' is

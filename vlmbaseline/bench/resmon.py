@@ -68,6 +68,8 @@ def main():
     else:
         src, parse = subprocess.Popen(["tegrastats", "--interval", ms], stdout=subprocess.PIPE, text=True), parse_tegra
     tegra = parse is parse_tegra
+    if not tegra:
+        src.stdout.readline()  # the first nvidia-smi line can be bogus (seen: 752 W at 7 % use), as in demo/sysmon
     psutil.cpu_percent(None)
     procs = {}
     while True:
