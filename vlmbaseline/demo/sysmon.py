@@ -57,38 +57,63 @@ def cpu_temp(root=HWMON):
     return None
 
 
-def gpu():
-    try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,utilization.gpu,power.draw,clocks.sm",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if r.returncode != 0 or not r.stdout.strip():
-        return {}
-    v = [_num(x) for x in r.stdout.splitlines()[0].split(",")]
+GPU_Q = "temperature.gpu,utilization.gpu,power.draw,clocks.sm"
+
+
+def parse_gpu(line):
+    v = [_num(x) for x in line.split(",")]
     return {k: x for k, x in zip(("gpu_c", "gpu_util", "gpu_w", "gpu_mhz"), v) if x is not None}
 
 
-def sample():
+class GpuReader:
+    """The last line of one long-running `nvidia-smi --query-gpu=... -l 1`. A fresh nvidia-smi per sample wakes an
+    idle GPU and its first reading is wrong (also the first line of this one, which is dropped) (752 W and 7 % on the 115 W laptop GPU, 2026-12-14; the same as
+    bench/resmon.py found on 12-03)."""
+
+    def __init__(self):
+        self.last, self.proc = {}, None
+        try:
+            self.proc = subprocess.Popen(["nvidia-smi", f"--query-gpu={GPU_Q}", "--format=csv,noheader,nounits", "-l", "1"],
+                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return
+        threading.Thread(target=self._read, daemon=True, name="sysmon-gpu").start()
+
+    def _read(self):
+        first = True
+        for line in self.proc.stdout:
+            if line.strip() and not first:  # the first line is the wake-up reading
+                self.last = parse_gpu(line)
+            first = False
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.terminate()
+
+
+def sample(gpu=None):
     out = battery()
     t = cpu_temp()
     if t is not None:
         out["cpu_c"] = t
-    out.update(gpu())
+    out.update(gpu.last if gpu is not None else {})
     return out
 
 
 def start(ev, every=10.0):
     """Log a 'sys' event now and every `every` seconds, on a daemon thread; returns the stop event."""
     stop = threading.Event()
+    g = GpuReader()
 
     def run():
+        stop.wait(min(every, 2.5))  # the second nvidia-smi line (the first is dropped)
         while True:
             try:
-                ev("sys", **sample())
+                ev("sys", **sample(g))
             except Exception:  # a reading must never stop the demo
                 pass
             if stop.wait(every):
+                g.close()
                 return
 
     threading.Thread(target=run, daemon=True, name="sysmon").start()

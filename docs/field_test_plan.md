@@ -69,3 +69,31 @@ Questions for run 7 (mix them; say them in your own words too): 여기가 어디
 
 Not covered here: other buildings and people new to the system (Codex item 4), and scoring by people other than
 the developer (item 5).
+
+## Readiness check and rehearsal (2026-12-14)
+
+The walk itself needs a person; this checks everything else on the laptop.
+
+| check | result |
+|---|---|
+| D435i on USB | seen (`lsusb`: Intel RealSense D435i) |
+| hydra-dev container | was stopped (exited 6 days before); started with `docker start hydra-dev` |
+| saved map and alignment for lab_03 | `outputs/live/maps/lab_03.db`, `outputs/live/lab_03_align.json` present |
+| battery | 96 %, charger plugged in (unplug before the runs) |
+| last real walk | 2026-11-26 (`~/hydra_data/vlm_walks/20261126_174550_lab_03`); none since the 11-27 settings |
+
+Rehearsal: the 11-26 walk replayed as live (`localize_bag.sh`, rate 1.0) into a demo server started with
+`--no-model --no-stt --no-tts` (the GPU was busy with benches), then `walk_report` on the session log.
+
+- The whole chain ran: bag -> RTAB-Map localization -> bridge -> demo server -> session log -> report.
+  272/276 poses localized, first fix 2.0 s, one 2.0 s 'searching' stretch (recovered), 1 jump over 1 m,
+  trusted share 99.1 %. `bench_live`: guidance trials arrived 40/40, 2 false reroutes.
+- These numbers are from the recorded odometry of 11-26, not from a live camera on battery: they check the tools,
+  not the bars above.
+- Found and fixed: the battery / heat log (`demo/sysmon.py`) started a new nvidia-smi every 10 s, and the first
+  reading of a waking GPU is wrong (752 W and 7 % logged on a 115 W GPU, every third sample). It now keeps one
+  nvidia-smi running and drops its first line (the same fix as `bench/resmon.py` on 12-03). Checked: 34 -> 12 W idle.
+- Worth watching on the walk: the CPU package reached 100 °C during the replay while other jobs ran. On battery,
+  with the model on the same laptop, note throttling in the report (`cpu_c_max`).
+
+Left for the person on the walk: runs 1-9 above, the sheet, and agreeing the bars.
