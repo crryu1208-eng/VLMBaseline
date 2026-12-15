@@ -44,6 +44,8 @@ class Bridge(Node):
         self.scene, self.server, self.rate = a.scene or al["scene"], a.server, a.rate
         self.user = a.user  # several users on one map: the demo server keeps their guidance apart
         self.token = os.environ.get("VLM_TOKEN", "")  # a team with a code (demo/team.py): the walker's join token
+        self.map_version = al.get("map_version")  # a map package's alignment (maps/package.py): poses carry it, so a
+        # device that switched to another version drops the poses of this one
         self.core = PoseCore(al, gate=not a.no_gate)
         self.log = open(a.log, "a") if a.log else None
         self.raw = open(a.raw, "a") if a.raw else None
@@ -87,7 +89,8 @@ class Bridge(Node):
         if rec is None:
             return
         rec = {"scene": self.scene, **({"user": self.user} if self.user else {}),
-               **({"token": self.token} if self.token else {}), **rec}
+               **({"token": self.token} if self.token else {}),
+               **({"map_version": self.map_version} if self.map_version else {}), **rec}
         if self.log:
             self.log.write(json.dumps(rec) + "\n")
             self.log.flush()

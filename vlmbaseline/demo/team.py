@@ -380,6 +380,50 @@ class Team:
             return {"status": "rejected", "reason": f"모르는 명령입니다: {kind}"}
         return self._write(req_id, {"command": [scene, kind, args, map_version, expected_revision]}, fn)
 
+    # ------------------------------------------------------------ map versions (4.2, 6.14: publish, roll back)
+    def current_map(self, scene):
+        r = self.store.one("SELECT * FROM publication WHERE scene=? ORDER BY activation_id DESC LIMIT 1", (scene,))
+        return None if r is None else dict(r)
+
+    def activate(self, token, req_id, scene, map_version, kind="publish", expected_activation=None, force=False):
+        """The leader makes map_version the scene's current one (kind 'publish', or 'rollback' to an earlier one: a new
+        activation too). Refused while assignments of the scene are active (6.8: the first operation switches after
+        the team's missions), unless force; 'conflict' when another activation came first."""
+        def fn(db):
+            u = self._user(db, token)
+            self._sweep(db)
+            if u["role"] != "leader":
+                raise TeamError("rejected", "지도 판을 바꾸는 것은 지휘자만 할 수 있습니다")
+            cur = db.execute("SELECT * FROM publication WHERE scene=? ORDER BY activation_id DESC LIMIT 1",
+                             (scene,)).fetchone()
+            cur_id = cur["activation_id"] if cur else 0
+            if expected_activation is not None and int(expected_activation) != cur_id:
+                return {"status": "conflict", "activation_id": cur_id, "reason": "그사이 다른 판이 발행되었습니다"}
+            n = db.execute("SELECT COUNT(*) FROM assignments WHERE scene=? AND status='active'", (scene,)).fetchone()[0]
+            if n and not force:
+                return {"status": "rejected", "reason": f"진행 중인 배정이 {n}개 있습니다. 임무가 끝난 뒤 바꿉니다"}
+            cutoff = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+            cur2 = db.execute("INSERT INTO publication (scene, map_version, base_activation_id, kind, cutoff_seq, by, t) "
+                              "VALUES (?,?,?,?,?,?,?)", (scene, map_version, cur_id or None, kind, cutoff, u["name"],
+                                                          self.now()))
+            aid = cur2.lastrowid
+            self.store.add_event(db, "map_activated", u["name"], scene, map_version, activation_id=aid,
+                                 previous=cur["map_version"] if cur else None, how=kind)
+            self.map_versions[scene] = map_version
+            return {"status": "ok", "activation_id": aid, "map_version": map_version,
+                    "previous": cur["map_version"] if cur else None}
+        return self._write(req_id, {"activate": [scene, map_version, kind, expected_activation, force]}, fn)
+
+    def set_active_map(self, token, scene, map_version, device_gen=None):
+        """The version a user's device really uses now (it may lag behind the published one)."""
+        with self.store.tx() as db:
+            u = self._user(db, token)
+            db.execute("INSERT OR REPLACE INTO active_maps VALUES (?,?,?,?,?)",
+                       (u["name"], scene, device_gen, map_version, self.now()))
+
+    def active_maps(self, scene):
+        return {r["user"]: dict(r) for r in self.store.all("SELECT * FROM active_maps WHERE scene=?", (scene,))}
+
     def rally(self, scene):
         r = self.store.one("SELECT * FROM rally WHERE scene=?", (scene,))
         if r is None or r["name"] is None:

@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS observations (obs_id INTEGER PRIMARY KEY AUTOINCREMEN
     assignment_id TEXT, assignment_revision INTEGER, mission_id TEXT, applied INTEGER, why TEXT);
 CREATE TABLE IF NOT EXISTS facts (scene TEXT, target_id TEXT, state TEXT, evidence TEXT, t REAL,
     PRIMARY KEY (scene, target_id));
+CREATE TABLE IF NOT EXISTS publication (activation_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, map_version TEXT,
+    base_activation_id INTEGER, kind TEXT, cutoff_seq INTEGER, by TEXT, t REAL);
+CREATE TABLE IF NOT EXISTS active_maps (user TEXT, scene TEXT, device_gen INTEGER, map_version TEXT, t REAL,
+    PRIMARY KEY (user, scene));
 CREATE TABLE IF NOT EXISTS rally (scene TEXT PRIMARY KEY, area_id INTEGER, name TEXT, anchor TEXT, map_version TEXT,
     revision INTEGER, by TEXT, t REAL);
 """

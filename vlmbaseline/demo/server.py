@@ -30,6 +30,7 @@ from vlmbaseline.demo.executor import HOLD_GO, NO_FOLLOW, Executor  # noqa: F401
 from vlmbaseline.demo.shared import Shared
 from vlmbaseline.demo.store import Store
 from vlmbaseline.demo.team import Team
+from vlmbaseline.maps.package import carry_blocks, manifest, open_index, take_block, verify
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial import nav
 from vlmbaseline.spatial.follow import Follower, josa
@@ -46,7 +47,8 @@ HOLD_ASK = "지금 위치가 정확하지 않아 위치를 기준으로 한 답�
 ME = "나"  # the user when a page or pipeline does not say
 API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
-             "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync")
+             "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/maps/publish",
+             "/api/maps/rollback", "/api/devices/active_map")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
 GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
@@ -120,8 +122,9 @@ class _View(MutableMapping):
 
 class Demo:
     def __init__(self, scenes, model_id, aug, use_model=True, use_tts=True, use_stt=True, log=None, state=":memory:",
-                 team_code=None):
+                 team_code=None, maps=None):
         self.aug = Path(aug)
+        self.maps = maps  # map packages (vlmbaseline/maps/package.py): <maps>/<version>/; None = data/<scene> only
         self.log = log  # eventlog.EventLog or None
         self.speaker = self.listener = None
         if use_tts:
@@ -138,6 +141,7 @@ class Demo:
         except Exception as e:  # search still works on descriptions only
             print("text encoder not loaded:", e)
         proc = model = None
+        self.enc = enc
         if use_model:
             from vlmbaseline.bench.run import load
             proc, model = load(model_id, "4bit")
@@ -161,6 +165,11 @@ class Demo:
         self.team = Team(Store(state), team_code, map_versions={n: export_version(n) for n in self.idx})
         self.shared = {n: Shared(n, export_version(n), self.team.store) for n in self.idx}  # what the users share
         self.tokens = {}  # user -> token (the executor here reports for the user; stage 3 moves it to the device)
+        for name in list(self.idx):  # the version published last (a restart opens it again)
+            cur = self.team.current_map(name) if maps else None
+            if cur is not None and cur["map_version"] != self.shared[name].version:
+                self._switch(name, cur["map_version"], "server")
+                self.team.map_versions[name] = cur["map_version"]
 
     # ------------------------------------------------------------ the team side (demo/team.py)
     def _teamsvc(self):
@@ -433,6 +442,8 @@ class Demo:
         team, idx, sh = self._teamsvc(), self.idx[name], self.shared[name]
         tok = req.get("token") or self._tok(user)
         team.heartbeat(tok)
+        if req.get("active_map"):
+            team.set_active_map(tok, name, str(req["active_map"]), req.get("device_gen"))
         out = []
         for it in list(req.get("items") or [])[:200]:
             rid, kind, b = it.get("req_id"), it.get("kind"), dict(it.get("body") or {})
@@ -468,7 +479,9 @@ class Demo:
             else:
                 sh.targets.pop(user, None)
         g = getattr(idx, "rally_at", None)
+        cur = team.current_map(name)
         return {"status": "ok", "server_now": round(team.now(), 3), "map_version": sh.version, "results": out,
+                "map_current": {"map_version": sh.version, "activation_id": cur and cur["activation_id"]},
                 "assignments": team.assignments(owner=user, scene=name),
                 "blocks": list(idx.blocks.records.values()),
                 "rally": g and {**g, "by": (sh.rally or {}).get("by")},
@@ -482,9 +495,9 @@ class Demo:
                 e = sh.apply(str(b["kind"]), user, dict(b.get("data") or {}))
                 return {"status": "ok", "seq": e["seq"]}
             new = b["block_id"] not in idx.blocks.records
-            rec = idx.blocks.add(b["places"], b.get("segment"), b.get("xy"), user, b.get("t_obs"),
-                                 b.get("map_version", ""), block_id=b["block_id"])
-            if new:
+            take_block(idx, dict(b, reporter=user, status=b.get("status", "active")), sh.version)  # by segment if
+            rec = idx.blocks.records[b["block_id"]]  # reported on another version (a device not switched yet)
+            if new and rec["status"] == "active":
                 blk = {"xy": rec["xy"], "places": rec["places"], "by": user, "t": round(time.time(), 2),
                        "block_id": rec["block_id"], "status": "active"}
                 sh.blocks.append(blk)
@@ -493,6 +506,62 @@ class Demo:
                     if n == name and u != user:
                         e.on_block(blk)
             return {"status": "ok", "block_id": rec["block_id"], "new": new}
+
+    # ------------------------------------------------------------ map versions (stage 4: 4.2, 6.8, 6.14)
+    def publish(self, name, user, req):
+        """POST /api/maps/publish {map_version} or /api/maps/rollback {to}: the leader makes a verified package the
+        scene's current version (a roll back is a new activation of an earlier one). Blocks are carried over by their
+        segment, including those added meanwhile; the users' guidance stops and they are told."""
+        if not self.maps:
+            return {"status": "rejected", "reason": "이 서버는 지도 판을 관리하지 않습니다(--maps)"}
+        kind = "rollback" if req.get("to") else "publish"
+        ver = str(req.get("to") or req.get("map_version") or "")
+        d = Path(self.maps) / ver
+        if not re.fullmatch(r"[\w.\-]+", ver) or not d.is_dir():
+            return {"status": "rejected", "reason": f"없는 판입니다: {ver}"}
+        team = self._teamsvc()
+        if kind == "rollback" and not team.store.one("SELECT 1 FROM publication WHERE scene=? AND map_version=?",
+                                                     (name, ver)):
+            return {"status": "rejected", "reason": f"발행한 적이 없는 판으로는 되돌릴 수 없습니다: {ver}"}
+        bad = verify(d)
+        if bad:
+            self.ev("map_refused", scene=name, user=user, map_version=ver, problems=bad[:5])
+            return {"status": "rejected", "reason": "판 꾸러미가 맞지 않습니다", "problems": bad[:5]}
+        res = team.activate(self._tok(user), req.get("req_id"), name, ver, kind, req.get("expected_activation"),
+                            bool(req.get("force")))
+        if res["status"] == "ok" and self.shared[name].version != ver:
+            res = dict(res, blocks=self._switch(name, ver, user))
+        return res
+
+    def _switch(self, name, ver, user):
+        """The scene's map becomes the package ver: a new index with the blocks and the rally point carried over, the
+        model's tools on it, every executor stopped and moved to it."""
+        new = open_index(Path(self.maps) / ver, getattr(self, "enc", None))
+        with self.lock, self.flock:
+            old = self.idx[name]
+            carried = carry_blocks(old.blocks, new, ver)
+            g = getattr(old, "rally_at", None)
+            if g and ((g["kind"] == "area" and g["ref"] in new.s.areas) or g.get("ref") in new.obj):
+                new.rally_at = g
+            self.idx[name] = new
+            if name in self.agent:
+                from vlmbaseline.spatial.agent import Agent
+                a = self.agent[name]
+                self.agent[name] = Agent(a.proc, a.model, new) if isinstance(a, Agent) else a
+                if not isinstance(a, Agent) and hasattr(a, "idx"):
+                    a.idx = new
+            sh = self.shared[name]
+            sh.version = ver
+            sh.blocks = [{"xy": r["xy"], "places": r["places"], "by": r["reporter"], "t": r["t_obs"],
+                          "block_id": b, "status": r["status"]} for b, r in new.blocks.records.items()]
+            for (n, u), e in list(self._exs().items()):
+                if n == name:
+                    e.stop()
+                    e.idx = new
+                    e.say([f"지도가 새 판({ver})으로 바뀌었습니다. 안내가 필요하면 다시 말해 주세요."], "map")
+            self._teamsvc().map_versions[name] = ver
+        self.ev("map_switch", scene=name, user=user, map_version=ver, blocks=carried)
+        return carried
 
     def answer(self, name, q, pose, history=None, user=ME):
         """POST /api/ask with device=true: the server's model answers a question a device's rules did not take; the
@@ -671,6 +740,24 @@ def make_handler(demo: Demo):
             if u.path == "/api/assignments":
                 return self._send(200, {"api_version": API_VERSION,
                                         "assignments": team.assignments(qs.get("owner"), qs.get("scene"))})
+            if u.path == "/api/maps/current" and qs.get("scene") in demo.idx:
+                cur = team.current_map(qs["scene"])
+                return self._send(200, {"api_version": API_VERSION, "scene": qs["scene"],
+                                        "map_version": demo.shared[qs["scene"]].version,
+                                        "activation_id": cur and cur["activation_id"],
+                                        "active_maps": team.active_maps(qs["scene"])})
+            m = re.fullmatch(r"/api/maps/([\w.\-]+)/(manifest|file)", u.path)
+            if m and demo.maps and (Path(demo.maps) / m[1] / "manifest.json").is_file():
+                man = manifest(Path(demo.maps) / m[1])
+                if m[2] == "manifest":
+                    return self._send(200, man)
+                f = qs.get("path", "")
+                if f not in man["files"]:  # only the package's own files
+                    return self._send(404, {"error": "not in the package"})
+                with open(Path(demo.maps) / m[1] / f, "rb") as fh:  # from an offset: a download carried on
+                    fh.seek(max(0, int(qs.get("offset", 0))))
+                    data = fh.read(int(qs.get("limit", 8 << 20)))
+                return self._send(200, data, "application/octet-stream")
             if u.path == "/api/facts" and qs.get("scene") in demo.idx:
                 return self._send(200, {"api_version": API_VERSION, "facts": team.facts(qs["scene"]),
                                         "observations": team.observations(qs["scene"])})
@@ -725,6 +812,13 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.sync(req["scene"], demo.who(req), req)
+            if path in ("/api/maps/publish", "/api/maps/rollback"):
+                if req.get("scene") not in demo.idx:
+                    return {"status": "rejected", "reason": "scene"}
+                return demo.publish(req["scene"], demo.who(req), req)
+            if path == "/api/devices/active_map":
+                team.set_active_map(tok, req.get("scene"), str(req.get("map_version")), req.get("device_gen"))
+                return {"status": "ok"}
             return None
 
         def do_POST(self):
@@ -846,6 +940,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1",
                     help="address to listen on; another than this computer (the field network) needs --team-code")
     ap.add_argument("--team-code", default=None, help="team code to join (demo/team.py); none: an open team")
+    ap.add_argument("--maps", default=None, help="map packages (vlmbaseline/maps/package.py): published versions")
     ap.add_argument("--state", default=":memory:",
                     help="SQLite file of the team's events, requests, assignments, observations (survives a restart)")
     ap.add_argument("--sys-every", type=float, default=10.0,
@@ -857,7 +952,7 @@ def main():
         Path(a.state).parent.mkdir(parents=True, exist_ok=True)
     log = None if a.no_log else EventLog(keep_audio=a.keep_audio)
     demo = Demo(a.scenes, a.model, a.aug, use_model=not a.no_model, use_tts=not a.no_tts, use_stt=not a.no_stt,
-                log=log, state=a.state, team_code=a.team_code)
+                log=log, state=a.state, team_code=a.team_code, maps=a.maps)
     demo.ev("start", scenes=a.scenes, model=None if a.no_model else a.model, tts=not a.no_tts, stt=not a.no_stt,
             keep_audio=a.keep_audio)
     if log:

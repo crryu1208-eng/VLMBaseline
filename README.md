@@ -21,6 +21,7 @@ Producing and merging scene graphs stays in hydra-observation-ws.
     scripts/              saved map, bag replay and live camera runs (inside the hydra-dev ROS 2 container)
     vlmbaseline/demo/     local web page to try the agent (stdlib http.server, one HTML file)
     vlmbaseline/device/   a user's device: the executor, offline, synced with the demo server (multi-user stage 3)
+    vlmbaseline/maps/     map version packages: build, verify, open, blocks carried between versions (stage 4)
     vlmbaseline/bench/    VLM benchmark (object naming, descriptions, scene QA)
     docs/                 export format, design notes
     tests/
@@ -100,7 +101,16 @@ Stage 3, the executor on the user's device (vlmbaseline/device): the device keep
 server (`POST /api/sync`, every item once by `req_id`) and judges assignment time on its monotonic clock. The
 localization bridge then posts to the device:
 
-    python -m vlmbaseline.device --server http://<server>:8765 --scene lab_03 --user A --token <token> --state device.sqlite
+    python -m vlmbaseline.device --server http://<server>:8765 --scene lab_03 --user A --token <token> --state device.sqlite \
+        --maps outputs/device_maps
+
+Stage 4, map versions (vlmbaseline/maps): the localization map, its alignment and the scene graph as one package with
+hashes; a package whose database and alignment do not pair does not open. The leader publishes or rolls back
+(`POST /api/maps/publish {map_version}`, `/api/maps/rollback {to}`, server `--maps outputs/maps`); devices fetch the
+current version, switch when no mission runs, and keep the last good one:
+
+    python -m vlmbaseline.maps.package build outputs/maps lab_03-v1 --db outputs/live/maps/lab_03.db \
+        --align outputs/live/lab_03_align.json --export data/lab_03 --aug outputs/augmented/lab_03
 
 In code: `Agent(proc, model, SpatialIndex(scene)).ask("여기서 가장 가까운 화분까지 어떻게 가?", pose=(x, y, yaw))`;
 without `pose`, guidance needs a start object named in the question.
@@ -111,7 +121,8 @@ missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (
 unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (what the map does not have);
 small models and rules: [docs/bench_2026-12-02_small_models.md](docs/bench_2026-12-02_small_models.md);
 several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md),
-[docs/bench_2026-12-15_multiuser_stage3.md](docs/bench_2026-12-15_multiuser_stage3.md) (on the device).
+[docs/bench_2026-12-15_multiuser_stage3.md](docs/bench_2026-12-15_multiuser_stage3.md) (on the device),
+[docs/bench_2026-12-15_multiuser_stage4.md](docs/bench_2026-12-15_multiuser_stage4.md) (map versions).
 
 ## Licenses
 

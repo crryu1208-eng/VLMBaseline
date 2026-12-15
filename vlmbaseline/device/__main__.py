@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from vlmbaseline.demo.server import _np, export_version
 from vlmbaseline.device.device import Device, Http
+from vlmbaseline.device.maps import MapCache
 from vlmbaseline.scene import attach_areas, attach_vlm, load_export
 from vlmbaseline.spatial.tools import SpatialIndex
 
@@ -56,6 +57,8 @@ def handler(dev):
             if u.path == "/api/device":
                 with dev.lock:
                     return self._send(200, {"online": dev.online, "map_ok": dev.map_ok, "boot": dev.boot,
+                                            "map_version": dev.shared.version, "server_map": dev.server_map,
+                                            "maps": dev.maps.state if dev.maps else None,
                                             "relocalize": dev.relocalize, "to_send": len(dev.store.pending(1000)),
                                             "assignments": {a: dev.lease_state(a) for a in dev.expires},
                                             "mission": getattr(dev.ex.m, "name", None)})
@@ -86,20 +89,25 @@ def main():
     ap.add_argument("--state", default="outputs/device.sqlite")
     ap.add_argument("--port", type=int, default=8766)
     ap.add_argument("--every", type=float, default=1.0, help="seconds between syncs with the server")
+    ap.add_argument("--maps", help="the device's map versions (device/maps.py): fetched from the server, switched to")
     ap.add_argument("--model", help="a small model on this machine (or served: VLM_SERVER), for questions offline")
     a = ap.parse_args()
-    idx = load(a.scene)
+    net = Http(a.server)
+    cache = MapCache(a.maps, net) if a.maps else None
+    idx, ver = cache.open() if cache else (None, None)  # the version in use, else the last good one
+    if idx is None:
+        idx, ver = load(a.scene), export_version(a.scene)
     model = None
     if a.model:
         from vlmbaseline.bench.run import load as load_model
         from vlmbaseline.spatial.agent import Agent
         model = Agent(*load_model(a.model, "4bit"), idx)  # with VLM_SERVER set: the served model, a.model the processor
-    dev = Device(idx, a.scene, a.user, a.state, Http(a.server), token=a.token, version=export_version(a.scene),
-                 model=model)
+    dev = Device(idx, a.scene, a.user, a.state, net, token=a.token, version=ver, model=model, maps=cache)
 
     def sync():
         while True:
-            dev.tick()
+            if dev.tick():
+                dev.update_map()  # toward the server's current version (fetched here, switched when no mission)
             time.sleep(a.every)
     threading.Thread(target=sync, daemon=True).start()
     h = ThreadingHTTPServer(("127.0.0.1", a.port), handler(dev))

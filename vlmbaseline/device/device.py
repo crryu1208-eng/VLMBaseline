@@ -28,12 +28,14 @@ import json
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
 from vlmbaseline.demo.executor import Executor
 from vlmbaseline.demo.shared import Shared
 from vlmbaseline.device.store import DeviceStore, Pickler, Unpickler
+from vlmbaseline.maps.package import carry_blocks, open_index, take_block
 from vlmbaseline.spatial.follow import Follower
 from vlmbaseline.spatial.mission import ReconMission, SearchMission, apply_rally
 
@@ -49,6 +51,9 @@ RESUMED = "위치를 다시 맞췄습니다. 이어서 안내합니다. "
 LEASE_SAY = {"expired": "배정 기한이 지나, 이 대상의 결과는 관측으로만 남깁니다. 안내는 계속합니다.",
              "unknown": "배정 기한을 확인할 수 없어, 이 대상의 결과는 관측으로만 남깁니다. 안내는 계속합니다."}
 MAP_DIFF = "서버의 지도 판이 이 기기와 달라 팀 배정은 받지 않습니다. 안내와 대피는 이 기기의 지도로 계속합니다."
+MAP_NO_SPACE = "저장 공간이 모자라 새 지도를 받지 못했습니다. 지금 지도로 계속합니다."
+MAP_LATER = "임무가 끝나면 새 지도로 바꿉니다."
+MAP_SWITCHED = "지도를 새 판으로 바꿨습니다. 위치를 다시 확인한 뒤 안내합니다."
 
 
 class Http:
@@ -70,6 +75,19 @@ class Http:
                 return {"status": "error", "code": e.code}
         except (OSError, TimeoutError) as e:
             raise ConnectionError(str(e)) from e
+
+    def get_bytes(self, path, params=None):
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        try:
+            with urllib.request.urlopen(url, timeout=self.timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            raise ConnectionError(f"HTTP {e.code}") from e
+        except (OSError, TimeoutError) as e:
+            raise ConnectionError(str(e)) from e
+
+    def get_json(self, path, params=None):
+        return json.loads(self.get_bytes(path, params))
 
 
 class Lease:
@@ -133,7 +151,7 @@ class Replica(Shared):
 
 class Device:
     def __init__(self, idx, scene, user, path, transport, token=None, version="", model=None,
-                 mono=time.monotonic, boot_id=None, device_gen=None):
+                 mono=time.monotonic, boot_id=None, device_gen=None, maps=None):
         self.idx, self.scene, self.user, self.transport, self.token = idx, scene, user, transport, token
         self.model, self.mono, self.device_gen = model, mono, device_gen
         self.boot = boot_id or uuid.uuid4().hex[:8]  # a restart is a new clock domain (6.11)
@@ -147,6 +165,7 @@ class Device:
         self.lease, self.expires = Lease(), {}  # assignment_id -> expires_at (server time)
         self.queued, self.sent_blocks, self.told, self.reasked = [], set(), set(), {}
         self.relocalize = False
+        self.maps, self.server_map, self.map_told, self.stale_poses = maps, None, set(), 0  # map versions (stage 4)
         self.events = []  # the executor's event log (kept short; the server has the shared events)
         self.refs = {id(idx): ("idx",), **{id(o): ("obj", o.symbol) for o in idx.s.objects},
                      **{id(p): ("place", p.id) for p in idx.s.places}}
@@ -263,6 +282,9 @@ class Device:
         """A pose from the device's localization (live/bridge.py's record). After a restart nothing is said until a
         trusted pose comes; then the current leg is planned from it."""
         with self.lock:
+            if rec.get("map_version") and rec["map_version"] != self.shared.version:
+                self.stale_poses += 1  # from the localization of another map version (before a switch): not used
+                return {"ok": False, "stale_map": rec["map_version"]}
             if self.relocalize:
                 trusted = rec.get("localized") and rec.get("pose") and not rec.get("uncertain")
                 if not trusted:
@@ -336,6 +358,8 @@ class Device:
                 for rid, kind, body in self.queued:
                     self.store.enqueue(db, rid, kind, body)
                 self.store.put(db, "state", buf.getvalue())
+                self.store.put(db, "version", self.shared.version.encode())  # what the state above is of
+                self.store.put(db, "blocks", json.dumps(list(self.idx.blocks.records.values())).encode())
             self.queued = []
 
     def _snapshot(self):
@@ -348,6 +372,12 @@ class Device:
     def _restore(self):
         blob = self.store.get("state")
         if blob is None:
+            return
+        ver = (self.store.get("version") or b"").decode()
+        if ver != self.shared.version:  # another map version opened (the last good one): the blocks, found again
+            for rec in json.loads(self.store.get("blocks") or b"[]"):  # by segment; the mission is not carried on
+                take_block(self.idx, rec, self.shared.version)
+            self.ex.say([f"지도 판이 {ver}에서 {self.shared.version}으로 바뀌어, 하던 안내는 이어 가지 않습니다."], "map")
             return
         back = {("idx",): self.idx, **{("obj", o.symbol): o for o in self.idx.s.objects},
                 **{("place", p.id): p for p in self.idx.s.places}}
@@ -385,7 +415,7 @@ class Device:
 
     def _body(self, items, after=None):
         return {"scene": self.scene, "token": self.token, "user": self.user, "device_gen": self.device_gen,
-                "clock_epoch": self.boot, "items": items, "after_seq": after if after is not None else 1 << 62}
+                "clock_epoch": self.boot, "items": items, "active_map": self.shared.version, "after_seq": after if after is not None else 1 << 62}
 
     def tick(self):
         """Send what is queued, hear the server's time, take the shared state, keep the current assignment. True when
@@ -410,8 +440,9 @@ class Device:
         with self.lock:
             self.online = True
             self.lease.heard(r["server_now"], t0, self.boot)
+            self.server_map = (r.get("map_current") or {}).get("map_version") or r.get("map_version")
             was_ok, self.map_ok = self.map_ok, r.get("map_version") == self.shared.version
-            if was_ok and not self.map_ok:
+            if was_ok and not self.map_ok and self.maps is None:  # with map versions: said only if it cannot follow
                 self.ex.say([MAP_DIFF], "map")
             with self.store.tx() as db:
                 for it, res in zip(items, r["results"]):
@@ -501,6 +532,64 @@ class Device:
         elif x.get("status") == "taken":
             cache[key] = {"assignment_id": None, "revision": None, "mission_id": a.get("mission_id"), "status": "taken"}
             self.ex.say([f"이 대상은 {x.get('owner')}님에게 넘어갔습니다. 결과는 관측으로만 남깁니다."], "lease")
+
+    # ------------------------------------------------------------ map versions (stage 4)
+    def update_map(self):
+        """Toward the server's current version: fetch it (outside the lock: it may take long), then switch when no
+        mission runs. The status: 'same', 'no_space', 'offline', 'bad', 'deferred', 'ok' or 'failed'."""
+        ver = self.server_map
+        if not ver or ver == self.shared.version or self.maps is None:
+            return "same"
+        r = self.maps.fetch(ver)
+        st = r["status"] if r["status"] != "ok" else self.switch(ver)
+        say = {"no_space": MAP_NO_SPACE, "bad": MAP_DIFF, "failed": MAP_DIFF}.get(st)
+        if say and (st, ver) not in self.map_told:
+            self.map_told.add((st, ver))
+            with self.lock:
+                self.ex.say([say], "map")
+                self.commit()
+        return st
+
+    def switch(self, ver):
+        """Use the fetched version ver: guidance stops, the blocks and the rally point come over, the localization's
+        poses of the old version are dropped from now, and nothing is said until a trusted pose on ver. A running
+        mission is finished first (6.8); a version that does not open is not used (the one in use stays)."""
+        with self.lock:
+            m = self.ex.m
+            if m is not None and not m.arrived and not isinstance(m, Follower):
+                if ("later", ver) not in self.map_told:
+                    self.map_told.add(("later", ver))
+                    self.ex.say([MAP_LATER], "map")
+                    self.commit()
+                return "deferred"
+            try:
+                idx = open_index(self.maps.path(ver))
+            except Exception as e:
+                self.ev("map_failed", map_version=ver, error=f"{type(e).__name__}: {e}")
+                return "failed"
+            carry_blocks(self.idx.blocks, idx, ver)
+            g = getattr(self.idx, "rally_at", None)
+            if g and ((g["kind"] == "area" and g["ref"] in idx.s.areas) or g.get("ref") in idx.obj):
+                idx.rally_at = g
+            self.ex.stop()
+            self._use(idx, ver)
+            self.maps.activate(ver)
+            self.ex.say([MAP_SWITCHED], "map")
+            self.relocalize = True
+            self.map_ok = ver == self.server_map
+            self.commit()
+            return "ok"
+
+    def _use(self, idx, ver):
+        from vlmbaseline.spatial.agent import Agent
+        self.idx = self.ex.idx = idx
+        self.rules = Agent(None, None, idx)
+        if self.model is not None:
+            self.model = Agent(self.model.proc, self.model.model, idx)
+        self.refs = {id(idx): ("idx",), **{id(o): ("obj", o.symbol) for o in idx.s.objects},
+                     **{id(p): ("place", p.id) for p in idx.s.places}}
+        self.shared.version = ver
+        idx.blocks.prefix = f"{self.user}-{self.boot}-"
 
     def close(self):
         self.store.close()
