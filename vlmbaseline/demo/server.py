@@ -46,7 +46,7 @@ HOLD_ASK = "지금 위치가 정확하지 않아 위치를 기준으로 한 답�
 ME = "나"  # the user when a page or pipeline does not say
 API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
-             "/api/assignments/renew", "/api/assignments/reassign", "/api/command")
+             "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
 GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
@@ -420,6 +420,100 @@ class Demo:
         self.ev("command", scene=name, user=user, command=kind, args=args, result=res)
         return res
 
+    # ------------------------------------------------------------ devices (stage 3: the executor runs on the device)
+    def sync(self, name, user, req):
+        """POST /api/sync (design 7): a device sends what it queued (each item once, by req_id: a resent queue changes
+        nothing) and its position and target now; it gets back the server time, its assignments, the blocks and the
+        rally point of the map, and the shared events since after_seq. Items, in order:
+          report  {event_id, target_id, result, assignment_id, assignment_revision, mission_id, text, t_obs}
+          assign  {mission_id, kind, target_id}
+          renew   {assignment_id, expected_revision}
+          block   a block record (spatial/tools.py Blocks) the device's user reported
+          shared  {kind, data}: an event of the device's executor (checked, area, note, mission)"""
+        team, idx, sh = self._teamsvc(), self.idx[name], self.shared[name]
+        tok = req.get("token") or self._tok(user)
+        team.heartbeat(tok)
+        out = []
+        for it in list(req.get("items") or [])[:200]:
+            rid, kind, b = it.get("req_id"), it.get("kind"), dict(it.get("body") or {})
+            try:
+                if kind == "report":
+                    r = team.report(tok, rid, b.get("event_id"), b.get("target_id"), name, b.get("result"),
+                                    b.get("assignment_id"), b.get("assignment_revision"), b.get("mission_id"),
+                                    b.get("map_version"), b.get("t_obs"), str(b.get("text", ""))[:500],
+                                    req.get("device_gen"))
+                elif kind == "assign":
+                    r = team.assign(tok, rid, user, b.get("mission_id"), b.get("kind"), b.get("target_id"), name)
+                elif kind == "renew":
+                    r = team.renew(tok, rid, b.get("assignment_id"), b.get("expected_revision"))
+                elif kind in ("block", "shared"):
+                    with team.store.once(rid, {"kind": kind, **b}) as o:
+                        if not o.done:
+                            o.response = self._device_event(name, user, kind, b)
+                    r = o.response
+                else:
+                    r = {"status": "rejected", "reason": f"unknown item: {kind}"}
+            except (KeyError, ValueError, TypeError) as e:
+                r = {"status": "rejected", "reason": f"{type(e).__name__}: {e}"}
+            out.append({"req_id": rid, **r})
+        with self.flock:
+            if isinstance(req.get("user_state"), dict):  # the position the device trusts now, for the others
+                rec, old = dict(req["user_state"], t=round(time.time(), 2)), sh.users.get(user)
+                sh.users[user] = rec
+                if old is None or old.get("area") != rec.get("area"):
+                    sh.add("user", user, area=rec.get("area"), area_name=rec.get("area_name"), pose=rec.get("pose"))
+            tgt = req.get("target")
+            if tgt:
+                sh.targets[user] = tuple(tgt)
+            else:
+                sh.targets.pop(user, None)
+        g = getattr(idx, "rally_at", None)
+        return {"status": "ok", "server_now": round(team.now(), 3), "map_version": sh.version, "results": out,
+                "assignments": team.assignments(owner=user, scene=name),
+                "blocks": list(idx.blocks.records.values()),
+                "rally": g and {**g, "by": (sh.rally or {}).get("by")},
+                "shared": sh.since(int(req.get("after_seq") or 0))}
+
+    def _device_event(self, name, user, kind, b):
+        """One block or shared event from a device, applied (once: the caller holds the request)."""
+        idx, sh = self.idx[name], self.shared[name]
+        with self.flock:
+            if kind == "shared":
+                e = sh.apply(str(b["kind"]), user, dict(b.get("data") or {}))
+                return {"status": "ok", "seq": e["seq"]}
+            new = b["block_id"] not in idx.blocks.records
+            rec = idx.blocks.add(b["places"], b.get("segment"), b.get("xy"), user, b.get("t_obs"),
+                                 b.get("map_version", ""), block_id=b["block_id"])
+            if new:
+                blk = {"xy": rec["xy"], "places": rec["places"], "by": user, "t": round(time.time(), 2),
+                       "block_id": rec["block_id"], "status": "active"}
+                sh.blocks.append(blk)
+                sh.add("block", user, xy=rec["xy"], places=len(rec["places"]), block_id=rec["block_id"])
+                for (n, u), e in list(self._exs().items()):
+                    if n == name and u != user:
+                        e.on_block(blk)
+            return {"status": "ok", "block_id": rec["block_id"], "new": new}
+
+    def answer(self, name, q, pose, history=None, user=ME):
+        """POST /api/ask with device=true: the server's model answers a question a device's rules did not take; the
+        device starts any guidance itself from the trace. A rally the model set is confirmed here as for a page."""
+        idx, t = self.idx[name], time.perf_counter()
+        with self.lock:
+            if name in self.agent:
+                ans, trace = self.agent[name].ask(q, pose=pose, history=history)
+            else:
+                idx.pose = pose
+                ans, trace = "(모델 없이 실행 중: 도구 결과만 보여줍니다)", self._tools_only(idx, q)
+        command = self._propose(name, user, trace)
+        if command is not None and command["status"] != "ok":
+            ans = f"{command['reason']}. 재집결 지점은 그대로입니다."
+        elif command is not None:
+            with self.flock:
+                self._rally_changed(name, user)
+        self.ev("ask", scene=name, user=user, q=q, pose=pose, answer=ans, tools=compact_trace(trace), device=True,
+                sec=round(time.perf_counter() - t, 1))
+        return {"answer": ans, "trace": trace, "command": command, "sec": round(time.perf_counter() - t, 1)}
+
     # ------------------------------------------------------------ guidance while walking
     def stop_follow(self, name, user=ME):
         e = self._exs().get((name, user))
@@ -627,6 +721,10 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.command(req["scene"], demo.who(req), req)
+            if path == "/api/sync":
+                if req.get("scene") not in demo.idx:
+                    return {"status": "rejected", "reason": "scene"}
+                return demo.sync(req["scene"], demo.who(req), req)
             return None
 
         def do_POST(self):
@@ -707,6 +805,8 @@ def make_handler(demo: Demo):
                 hist = [{"q": str(h.get("q", ""))[:300], "a": str(h.get("a", ""))[:1500]}
                         for h in (req.get("history") or [])[-3:] if isinstance(h, dict)]
                 at = req.get("at") if isinstance(req.get("at"), dict) else None
+                if req.get("device"):  # the device runs the guidance; the server only answers
+                    return self._send(200, demo.answer(name, q, pose, hist, user=demo.who(req)))
                 self._send(200, demo.ask(name, q, pose, hist, live=bool(req.get("live")), user=demo.who(req), at=at))
             except PermissionError as e:
                 self._send(401, {"error": str(e)})

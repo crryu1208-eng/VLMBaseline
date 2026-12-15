@@ -71,8 +71,9 @@ class Blocks:
     revision; Followers and missions compare it to re-plan. 'recheck' (not confirmed for long) still closes: a block
     ends only when cleared by id (re-check on site, or the leader), and no record is deleted."""
 
-    def __init__(self):
+    def __init__(self, prefix=""):
         self.records, self.revision, self._n, self._closed = {}, 0, 0, (-1, frozenset())
+        self.prefix = prefix  # of new ids: a device names its blocks apart from the server's and the other devices'
 
     def add(self, places, segment=None, xy=None, reporter=None, t_obs=None, map_version="", block_id=None):
         """A new block; the same block_id again (a resent report) returns the record as it is."""
@@ -80,7 +81,7 @@ class Blocks:
             return self.records[block_id]
         self._n += 1
         self.revision += 1
-        bid = block_id if block_id is not None else f"B{self._n}"
+        bid = block_id if block_id is not None else f"{self.prefix}B{self._n}"
         r2 = lambda v: [round(float(v[0]), 2), round(float(v[1]), 2)]
         rec = {"block_id": bid, "map_version": map_version or "", "places": sorted(places),
                "segment": [r2(v) for v in segment] if segment is not None else None,

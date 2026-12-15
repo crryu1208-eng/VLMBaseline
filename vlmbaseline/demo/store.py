@@ -62,17 +62,28 @@ class Store:
             self.db.execute("PRAGMA synchronous=FULL")  # a commit is on disk before the reply goes out
         self.db.executescript(SCHEMA)
         self.lock = threading.RLock()
+        self.depth = 0  # a tx() inside another (same thread, under the lock) is part of the outer one
 
     @contextmanager
     def tx(self):
         """One write transaction (BEGIN IMMEDIATE: the single writer); rolled back on any error."""
         with self.lock:
+            if self.depth:
+                self.depth += 1
+                try:
+                    yield self.db
+                finally:
+                    self.depth -= 1
+                return
             self.db.execute("BEGIN IMMEDIATE")
+            self.depth = 1
             try:
                 yield self.db
             except BaseException:
                 self.db.execute("ROLLBACK")
                 raise
+            finally:
+                self.depth = 0
             self.db.execute("COMMIT")
 
     @contextmanager

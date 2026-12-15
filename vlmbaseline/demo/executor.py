@@ -14,6 +14,7 @@ The server's link is demo/server.py _Link; tests/test_executor.py runs an execut
 from __future__ import annotations
 
 import time
+import uuid
 
 from vlmbaseline.spatial.follow import Follower, josa
 from vlmbaseline.spatial.mission import FOUND, NOT_FOUND, EvacMission, RallyMission, ReconMission, SearchMission, _norm
@@ -171,8 +172,8 @@ class Executor:
         cur = m.order[m.i].symbol if m.i < len(m.order) else None
         if res is None or at["target_id"] == cur:
             return None
-        rep = self.link.report(at.get("req_id"), at.get("event_id") or f"{self.user}:{time.time()}", at["target_id"],
-                               res, assignment_id=at.get("assignment_id"),
+        eid = at.get("event_id") or f"{self.user}:{uuid.uuid4().hex}"
+        rep = self.link.report(at.get("req_id"), eid, at["target_id"], res, assignment_id=at.get("assignment_id"),
                                assignment_revision=at.get("assignment_revision"), mission_id=at.get("mission_id"))
         word = "찾음" if res == "found" else "없음"
         return dict(rep, answer=f"앞서 안내한 {at['target_id']}에 대한 '{word}'으로 기록했습니다. 지금 대상은 {cur}입니다.")
@@ -286,7 +287,8 @@ class Executor:
         if kind is None:  # plain guidance: nothing to share but the position
             return
         c = m.__dict__.setdefault("_synced", {"results": 0, "blocks": 0, "notes": {}, "started": False, "ended": False,
-                                             "assign": {}, "id": f"{user}-{kind}-{int(time.time() * 1000)}"})
+                                             "assign": {}, "id": f"{user}-{kind}-{uuid.uuid4().hex[:12]}"})
+        # not from the clock: a clock set back would give an id used before, and its reports would be taken as resends
         if not c["started"]:
             c["started"] = True
             sh.add("mission", user, mission=kind, name=getattr(m, "name", None), state="started")

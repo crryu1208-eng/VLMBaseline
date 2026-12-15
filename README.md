@@ -20,6 +20,7 @@ Producing and merging scene graphs stays in hydra-observation-ws.
     vlmbaseline/live/     live pose: RTAB-Map localization in a saved map -> export frame -> demo (ROS 2 side: bridge.py)
     scripts/              saved map, bag replay and live camera runs (inside the hydra-dev ROS 2 container)
     vlmbaseline/demo/     local web page to try the agent (stdlib http.server, one HTML file)
+    vlmbaseline/device/   a user's device: the executor, offline, synced with the demo server (multi-user stage 3)
     vlmbaseline/bench/    VLM benchmark (object naming, descriptions, scene QA)
     docs/                 export format, design notes
     tests/
@@ -94,6 +95,13 @@ the leader sets or clears. Writes carry a `req_id` and are done at most once. On
 
 Without `--team-code` the team is open (the laptop demo as before) and only this computer may connect.
 
+Stage 3, the executor on the user's device (vlmbaseline/device): the device keeps its own map copy and device.sqlite
+(mission, what is still to send), works offline (fixed rules, guidance, evacuation, '찾음' / '없음'), syncs with the
+server (`POST /api/sync`, every item once by `req_id`) and judges assignment time on its monotonic clock. The
+localization bridge then posts to the device:
+
+    python -m vlmbaseline.device --server http://<server>:8765 --scene lab_03 --user A --token <token> --state device.sqlite
+
 In code: `Agent(proc, model, SpatialIndex(scene)).ask("여기서 가장 가까운 화분까지 어떻게 가?", pose=(x, y, yaw))`;
 without `pose`, guidance needs a start object named in the question.
 
@@ -102,7 +110,8 @@ Results: [docs/bench_2026-11-19.md](docs/bench_2026-11-19.md); live position: [d
 missions: [docs/bench_2026-11-30_mission.md](docs/bench_2026-11-30_mission.md) (building search), [docs/bench_2026-11-30_evac.md](docs/bench_2026-11-30_evac.md) (evacuation route with detour), [docs/bench_2026-12-01_recon.md](docs/bench_2026-12-01_recon.md) (area reconnaissance report), [docs/bench_2026-12-01_exits.md](docs/bench_2026-12-01_exits.md) (entrances and passages), [docs/bench_2026-12-01_rally.md](docs/bench_2026-12-01_rally.md) (rally point);
 unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (what the map does not have);
 small models and rules: [docs/bench_2026-12-02_small_models.md](docs/bench_2026-12-02_small_models.md);
-several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md).
+several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md),
+[docs/bench_2026-12-15_multiuser_stage3.md](docs/bench_2026-12-15_multiuser_stage3.md) (on the device).
 
 ## Licenses
 

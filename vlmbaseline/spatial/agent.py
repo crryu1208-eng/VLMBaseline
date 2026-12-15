@@ -103,6 +103,10 @@ class Agent:
     def __init__(self, proc, model, index: SpatialIndex, max_steps=5):
         self.proc, self.model, self.idx, self.max_steps = proc, model, index, max_steps
         self.base = SYSTEM.format(labels=", ".join(label_ko(l) for l in sorted(index.labels)))
+        self.rules_only = proc is None  # a device without a model: ask() answers None when no rule takes the question
+        if self.rules_only:
+            self.eos = None
+            return
         tok = proc.tokenizer
         ends = [t for t in ("<|im_end|>", "<|endoftext|>", "<end_of_turn>", "<eos>") if t in tok.get_vocab()]
         self.eos = [tok.convert_tokens_to_ids(t) for t in ends] or None
@@ -161,6 +165,8 @@ class Agent:
         ruled = self._by_rule(question, pose, past, asked_areas)
         if ruled is not None:
             return ruled
+        if getattr(self, "rules_only", False):
+            return None
         msgs.append({"role": "user", "content": [{"type": "text", "text": said}]})
         if not (past and DEIXIS.search(question)):
             none = self._absent(question, asked_areas)

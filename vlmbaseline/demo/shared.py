@@ -70,6 +70,20 @@ class Shared:
                 "blocks": self.blocks, "checked": self.checked, "areas_done": self.areas_done, "notes": self.notes,
                 "targets": {u: list(t) for u, t in self.targets.items()}, "rally": self.rally}
 
+    def apply(self, kind, by, data):
+        """An event a device's executor made in its own copy (stage 3, /api/sync), made here too: the state it changes
+        (a checked target, a reconnoitred area, a note) and the event. Blocks and positions come their own way."""
+        t = round(time.time(), 2)
+        if kind == "checked":
+            self.checked[data["symbol"]] = {"result": data["result"], "by": by, "t": t}
+        elif kind == "area":
+            self.areas_done[data["area"]] = {"result": data["result"], "by": by, "t": t}
+        elif kind == "note":
+            self.notes.setdefault(data["area"], []).append({"text": data["text"], "by": by, "t": t})
+        elif kind not in ("mission",):
+            raise ValueError(f"not a device event: {kind}")
+        return self.add(kind, by, **data)
+
     # ------------------------------------------------------------ what the missions ask
     def skip_obj(self, me):
         def skip(sym):
