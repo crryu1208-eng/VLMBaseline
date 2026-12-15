@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS active_maps (user TEXT, scene TEXT, device_gen INTEGE
     PRIMARY KEY (user, scene));
 CREATE TABLE IF NOT EXISTS rally (scene TEXT PRIMARY KEY, area_id INTEGER, name TEXT, anchor TEXT, map_version TEXT,
     revision INTEGER, by TEXT, t REAL);
+CREATE TABLE IF NOT EXISTS uploads (upload_id TEXT PRIMARY KEY, user TEXT, session_id TEXT, manifest_revision INTEGER,
+    manifest TEXT, state TEXT, validation TEXT, t REAL, UNIQUE (user, session_id));
+CREATE TABLE IF NOT EXISTS upload_files (upload_id TEXT, path TEXT, size INTEGER, sha256 TEXT, committed INTEGER,
+    done INTEGER, PRIMARY KEY (upload_id, path));
 """
 
 

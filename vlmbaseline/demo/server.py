@@ -122,8 +122,9 @@ class _View(MutableMapping):
 
 class Demo:
     def __init__(self, scenes, model_id, aug, use_model=True, use_tts=True, use_stt=True, log=None, state=":memory:",
-                 team_code=None, maps=None):
+                 team_code=None, maps=None, sessions=None):
         self.aug = Path(aug)
+        self.sessions_dir = sessions  # uploaded session bundles (sessions/upload.py): <sessions>/<user>/<session>/
         self.maps = maps  # map packages (vlmbaseline/maps/package.py): <maps>/<version>/; None = data/<scene> only
         self.log = log  # eventlog.EventLog or None
         self.speaker = self.listener = None
@@ -172,6 +173,15 @@ class Demo:
                 self.team.map_versions[name] = cur["map_version"]
 
     # ------------------------------------------------------------ the team side (demo/team.py)
+    def uploads(self):
+        """Session bundles sent after a mission (sessions/upload.py), kept under --sessions."""
+        if getattr(self, "_uploads", None) is None:
+            if not getattr(self, "sessions_dir", None):
+                raise ValueError("이 서버는 세션을 받지 않습니다(--sessions)")
+            from vlmbaseline.sessions.upload import Sessions
+            self._uploads = Sessions(self._teamsvc().store, self.sessions_dir)
+        return self._uploads
+
     def _teamsvc(self):
         if getattr(self, "team", None) is None:  # a Demo made without __init__ (tests): an open team in memory
             self.team, self.tokens = Team(Store()), {}
@@ -746,6 +756,17 @@ def make_handler(demo: Demo):
                                         "map_version": demo.shared[qs["scene"]].version,
                                         "activation_id": cur and cur["activation_id"],
                                         "active_maps": team.active_maps(qs["scene"])})
+            if u.path == "/api/sessions":  # the uploads: the leader sees all, a member their own
+                tok = qs.get("token") or (qs.get("user") if team.team_code is None else None)
+                who = team.user_of(tok) if team.team_code is not None else tok
+                if not who:
+                    return self._send(401, {"status": "unauthorized"})
+                lead = team.store.one("SELECT role FROM users WHERE name=?", (who,))
+                try:
+                    rows = demo.uploads().list(None if lead and lead["role"] == "leader" else who)
+                except ValueError as e:
+                    return self._send(400, {"status": "rejected", "reason": str(e)})
+                return self._send(200, {"api_version": API_VERSION, "uploads": rows})
             m = re.fullmatch(r"/api/maps/([\w.\-]+)/(manifest|file)", u.path)
             if m and demo.maps and (Path(demo.maps) / m[1] / "manifest.json").is_file():
                 man = manifest(Path(demo.maps) / m[1])
@@ -777,7 +798,7 @@ def make_handler(demo: Demo):
             """Design 3rd draft 7: join, link, leave, heartbeat, pose, command, report, assignments. Every write takes
             req_id (resent = the same answer)."""
             team = demo._teamsvc()
-            req = self._json()
+            req = self._json(16_000_000 if path == "/api/sessions" else 200_000)  # a manifest lists every keyframe
             if path == "/api/join":
                 return team.join(req.get("name"), req.get("role"), req.get("team_code"), req.get("join_key"))
             if path == "/api/link":
@@ -816,20 +837,51 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.publish(req["scene"], demo.who(req), req)
+            if path == "/api/sessions" or (path.startswith("/api/sessions/") and path.endswith("/done")):
+                ss = demo.uploads()
+                user = team.user_of(tok) if team.team_code is not None else tok
+                if not user:
+                    raise PermissionError("참가증(token)이 필요합니다")
+                if path == "/api/sessions":
+                    return ss.begin(user, req.get("manifest") or {})
+                return ss.done(user, path.split("/")[3])
             if path == "/api/devices/active_map":
                 team.set_active_map(tok, req.get("scene"), str(req.get("map_version")), req.get("device_gen"))
                 return {"status": "ok"}
             return None
 
+        def do_PUT(self):
+            """PUT /api/sessions/<upload_id>?token=&path=&offset= : one piece of a file of a session bundle."""
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if not u.path.startswith("/api/sessions/") or u.path.count("/") != 3:
+                return self._send(404, {"error": "not found"})
+            try:
+                team, n = demo._teamsvc(), int(self.headers.get("Content-Length", 0))
+                if n > 64 << 20:
+                    return self._send(413, {"status": "rejected", "reason": "piece over 64 MB"})
+                user = team.user_of(q.get("token")) if team.team_code is not None else q.get("token")
+                if not user:
+                    raise PermissionError("참가증(token)이 필요합니다")
+                out = demo.uploads().put(user, u.path.split("/")[3], q.get("path", ""), int(q.get("offset", -1)),
+                                         self.rfile.read(n))
+            except PermissionError as e:
+                return self._send(401, {"status": "unauthorized", "reason": str(e)})
+            except ValueError as e:
+                return self._send(400, {"status": "rejected", "reason": str(e)})
+            return self._send({"conflict": 409}.get(out["status"], 200), {"api_version": API_VERSION, **out})
+
         def do_POST(self):
             path = urlparse(self.path).path
-            if path in TEAM_POST:
+            if path in TEAM_POST or path.startswith("/api/sessions"):
                 try:
                     out = self._team_post(path)
                 except PermissionError as e:
                     return self._send(401, {"api_version": API_VERSION, "status": "unauthorized", "reason": str(e)})
                 except (ValueError, TypeError, KeyError) as e:
                     return self._send(400, {"api_version": API_VERSION, "status": "rejected", "reason": str(e)})
+                if out is None:
+                    return self._send(404, {"api_version": API_VERSION, "status": "rejected", "reason": "not found"})
                 code = {"unauthorized": 401, "conflict": 409}.get(out.get("status"), 200)
                 return self._send(code, {"api_version": API_VERSION, **out})
             if path == "/api/live":
@@ -941,6 +993,7 @@ def main():
                     help="address to listen on; another than this computer (the field network) needs --team-code")
     ap.add_argument("--team-code", default=None, help="team code to join (demo/team.py); none: an open team")
     ap.add_argument("--maps", default=None, help="map packages (vlmbaseline/maps/package.py): published versions")
+    ap.add_argument("--sessions", default=None, help="where uploaded session bundles go (sessions/upload.py)")
     ap.add_argument("--state", default=":memory:",
                     help="SQLite file of the team's events, requests, assignments, observations (survives a restart)")
     ap.add_argument("--sys-every", type=float, default=10.0,
@@ -952,7 +1005,8 @@ def main():
         Path(a.state).parent.mkdir(parents=True, exist_ok=True)
     log = None if a.no_log else EventLog(keep_audio=a.keep_audio)
     demo = Demo(a.scenes, a.model, a.aug, use_model=not a.no_model, use_tts=not a.no_tts, use_stt=not a.no_stt,
-                log=log, state=a.state, team_code=a.team_code, maps=a.maps)
+                log=log, state=a.state, team_code=a.team_code, maps=a.maps,
+                sessions=a.sessions)
     demo.ev("start", scenes=a.scenes, model=None if a.no_model else a.model, tts=not a.no_tts, stt=not a.no_stt,
             keep_audio=a.keep_audio)
     if log:
