@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<meta name="claude:search" content="임무 뒤 지도 병합 흐름의 결과 보고 화면. 기준 판과 후보 판의 장소·통로·구역·물체를 나란히 그린 평면도와, 단계별 실행 시간, 세션 정합 후보, 위치 찾기 회귀, 검증 관문 결과를 보여 준다. 지도 판 검토 대시보드.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;600&family=Noto+Sans+KR:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0b0f,#eef0f8);--mute:light-dark(#5a5f70,#9aa1b8);--pale:light-dark(#eef2ff,#141a30);--line:light-dark(#d5dbef,#252d4a);--cob:#1240e0;--cobt:light-dark(#1240e0,#7d9bff);--bad:light-dark(#d1173f,#ff5c7a);--warn:light-dark(#b45f00,#ffb054);--good:light-dark(#0b0b0f,#eef0f8)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Noto Sans KR",system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-family:"Space Grotesk","Noto Sans KR",sans-serif;font-weight:600}
+.band{padding-block:clamp(22px,3vw,44px);padding-inline:max(4vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+header{background:var(--cob);color:#fff}
+header h1{font-size:clamp(28px,4vw,46px);line-height:1.05;margin:0 0 6px}
+header p{margin:0;opacity:.85;max-width:70ch}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-top:22px}
+.figs div{border-top:1px solid rgba(255,255,255,.35);padding-top:8px}
+.figs .num{font-size:clamp(26px,3.2vw,38px);line-height:1.1;display:block}
+.figs small{font-size:13px;opacity:.85}
+.figs .x .num{color:#ffd2da}
+h2{font-size:24px;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 16px;font-size:15px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.ctl label{display:flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:6px;cursor:pointer;font-size:15px;background:var(--bg)}
+.ctl input{width:18px;height:18px;accent-color:var(--cob)}
+.ctl label:focus-within{outline:2px solid var(--cobt)}
+.maps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr));gap:16px}
+.map{background:var(--pale);border-radius:8px;padding:10px}
+.map h3{margin:2px 4px 6px;font:600 16px "Space Grotesk","Noto Sans KR",sans-serif;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.map h3 span{font:400 13px Inter,"Noto Sans KR",sans-serif;color:var(--mute)}
+svg.plan{width:100%;height:auto;display:block}
+.key{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--mute);margin-top:10px}
+.key i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+#tip{position:fixed;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;padding:5px 8px;border-radius:4px;display:none;z-index:5;max-width:260px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:28px 40px}
+.rows{display:grid;gap:6px}
+.row{display:grid;grid-template-columns:8.5em minmax(0,1fr) 5.5em;gap:10px;align-items:center;font-size:14px}
+.row .bar{height:16px;background:var(--pale);border-radius:3px;position:relative;overflow:hidden}
+.row .bar b{position:absolute;inset:0 auto 0 0;background:var(--cob);border-radius:3px}
+.row .bar b.c{background:var(--mute)}
+.row .bar b.f{background:var(--bad)}
+.row .v{text-align:right;font-variant-numeric:tabular-nums;color:var(--mute)}
+.row .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.checks{display:grid;gap:0}
+.chk{display:grid;grid-template-columns:2.2em minmax(0,1fr);gap:4px 10px;padding:9px 0;border-bottom:1px solid var(--line);font-size:15px}
+.chk .m{font:600 15px "Space Grotesk",sans-serif;text-align:center;border-radius:4px;padding:1px 0;height:max-content}
+.chk.ok .m{color:var(--good);border:1px solid var(--line)}
+.chk.no.block .m{background:var(--bad);color:#fff}
+.chk.no.warn .m{background:var(--warn);color:#fff}
+.chk small{grid-column:2;color:var(--mute);font-size:13px}
+.lvl{font-size:12px;color:var(--mute);margin-left:6px}
+.cands{display:grid;gap:4px}
+.cand{display:grid;grid-template-columns:2.4em minmax(0,1fr) minmax(0,1fr) 4.6em;gap:8px;align-items:center;font-size:13px}
+.cand .bar{height:12px;background:var(--pale);position:relative;border-radius:2px}
+.cand .bar b{position:absolute;inset:0 auto 0 0;background:var(--mute);border-radius:2px}
+.cand.pick .bar b{background:var(--cob)}
+.cand .bar u{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--bad)}
+.cand.head{color:var(--mute)}
+.cand.pick{font-weight:600}
+.note{font-size:14px;color:var(--mute);margin-top:10px;max-width:70ch}
+.big{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin-bottom:14px}
+.big .num{font-size:30px;line-height:1.1;display:block}
+.big small{color:var(--mute);font-size:13px}
+.sess{font-size:15px;margin:0;padding:0;list-style:none}
+.sess li{padding:6px 0;border-bottom:1px solid var(--line)}
+.sess b{font-family:"Space Grotesk",sans-serif}
+.alt{background:var(--pale)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));gap:14px}
+.card{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--bg);display:flex;flex-direction:column}
+.card img{width:100%;aspect-ratio:4/3;object-fit:cover;background:var(--pale);display:block}
+.card .noimg{aspect-ratio:4/3;background:var(--pale);display:grid;place-items:center;color:var(--mute);font-size:13px;padding:10px;text-align:center}
+.card .b{padding:10px 12px;display:grid;gap:6px;font-size:14px}
+.card .b b{font:600 16px "Space Grotesk","Noto Sans KR",sans-serif}
+.card .b small{color:var(--mute);font-size:13px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.seg button,.bar2 button{min-height:44px;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:6px;font:600 15px Inter,"Noto Sans KR",sans-serif;cursor:pointer}
+.seg button[aria-pressed=true].k{background:var(--cob);border-color:var(--cob);color:#fff}
+.seg button[aria-pressed=true].r{background:var(--bad);border-color:var(--bad);color:#fff}
+.card input{font-size:16px;min-height:40px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);width:100%}
+button:focus-visible,input:focus-visible{outline:2px solid var(--cobt);outline-offset:1px}
+.card.k{border-color:var(--cob)}.card.r{opacity:.55}
+.bar2{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:10px 0;margin-top:16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.bar2 button.p{background:var(--cob);color:#fff;border-color:var(--cob);padding:0 18px}
+.bar2 span{color:var(--mute);font-size:14px}
+#out{width:100%;font:13px/1.4 ui-monospace,monospace;min-height:80px;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--pale);color:var(--ink)}
+.flow{display:flex;flex-wrap:wrap;gap:8px 18px;margin:0 0 18px}
+.flow div{font-size:14px;color:var(--mute)}.flow .num{font-size:28px;color:var(--ink);display:block;line-height:1.1}
+@media(prefers-reduced-motion:no-preference){svg.plan circle{transition:opacity .15s}}
+</style>
+</head>
+<body>
+<header class="band"><div class="in">
+<h1 id="t">후보 판 결과</h1>
+<p id="lead">임무 뒤 흐름이 만든 후보 판을 기준 판과 비교한다.</p>
+<div class="figs" id="figs"></div>
+</div></header>
+
+<section class="band"><div class="in">
+<h2>기준 판과 후보 판</h2>
+<p class="sub" id="mapsub">같은 좌표에 그렸다. 물체 위에 올리면 라벨과 영구 번호가 보인다.</p>
+<div class="ctl" id="ctl">
+<label><input type="checkbox" id="l-areas" checked> 구역 색</label>
+<label><input type="checkbox" id="l-edges" checked> 걷는 길</label>
+<label><input type="checkbox" id="l-objs" checked> 물체</label>
+<label><input type="checkbox" id="l-gone" checked> 사라진 물체 자리</label>
+<label><input type="checkbox" id="l-names"> 구역 이름</label>
+</div>
+<div class="maps" id="maps"></div>
+<div class="key" id="key"></div>
+</div></section>
+
+<section class="band" id="check" hidden><div class="in">
+<h2>사람 확인: 새로 본 물체</h2>
+<p class="sub" id="csub"></p>
+<div class="flow" id="cflow"></div>
+<div class="cards" id="cards"></div>
+<div class="bar2"><button class="p" id="copy" type="button">결정 복사</button><span id="cstat"></span></div>
+<textarea id="out" readonly aria-label="결정 JSON"></textarea>
+</div></section>
+
+<section class="band alt"><div class="in grid2">
+<div><h2>검증 관문</h2><p class="sub" id="gsub"></p><div class="checks" id="gate"></div></div>
+<div><h2>위치 찾기 회귀</h2><p class="sub">기존 걷기를 후보 판에서 다시 위치 찾기로 재생했다.</p><div id="walks"></div></div>
+</div></section>
+
+<section class="band"><div class="in grid2">
+<div><h2>단계별 실행</h2><p class="sub" id="ssub"></p><div class="rows" id="steps"></div></div>
+<div><h2>세션 판정과 정합</h2><p class="sub">정합 후보마다 기준→세션 일치율(막대)과 기준값(빨간 선). 파란 막대가 쓰인 후보.</p>
+<ul class="sess" id="judge"></ul><div id="align"></div></div>
+</div></section>
+
+<div id="tip"></div>
+<script type="application/json" id="data">{{DATA}}</script>
+<script>
+{
+const D = JSON.parse(document.getElementById('data').textContent);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const $ = id => document.getElementById(id);
+const G = D.gate || {checks: [], ok: null};
+const chk = n => (G.checks || []).find(c => c.check === n);
+const OP = {keep: ['유지', 'var(--ink)'], new: ['새로 생김', 'var(--cobt)'], hold: ['보류(사람 확인)', 'var(--warn)'],
+  merge: ['합쳐짐', '#8a4fd8'], split: ['나뉨', '#8a4fd8'], '': ['번호 없음', 'var(--mute)']};
+const AREA = ['#4f7cff','#00a3a3','#e07a1f','#8a4fd8','#d4497a','#2f9e44','#b08900','#5c6ac4','#0091d5','#c2410c','#7c3aed','#0f766e','#be185d','#4d7c0f'];
+
+// header
+const cm = D.candidate_map, id = D.identity || {}, loc = chk('localization'), w0 = (D.walks || [])[0];
+const kept = id.keep || 0, baseN = D.maps[0] ? D.maps[0].objects.filter(o => o[3]).length : 0;
+$('t').textContent = `${D.candidate}: ` + (G.ok ? '관문 통과, 발행할 수 있음' : G.ok === false ? '관문에서 막힘' : '관문 안 돌림');
+const blocked = (G.checks || []).filter(c => !c.ok && c.level === 'block').map(c => c.check);
+$('lead').textContent = `기준 판 ${D.base || '없음'}에 ${(D.accepted.accepted || []).join(', ') || '세션 없음'}을 더한 후보.` +
+  (blocked.length ? ` 막은 검사: ${blocked.join(', ')}.` : '');
+const total = D.steps.reduce((a, s) => a + (s.sec || 0), 0);
+const figs = [
+  [w0 ? w0.localized : '–', '위치 찾기 (회귀)', loc && !loc.ok],
+  [`${kept} / ${baseN}`, '기준 판 물체 중 번호 유지', baseN && kept < baseN * 0.9],
+  [cm ? cm.stuck : '–', '출구로 못 가는 장소', cm && cm.stuck > 0],
+  [cm ? cm.islands : '–', '섬으로 표시한 장소', false],
+  [cm ? cm.components.length : '–', '장소 덩어리 수', cm && cm.components.length > 1],
+  [`${Math.round(total / 60)}분`, '단계 실행 시간 합', false],
+];
+$('figs').innerHTML = figs.map(f => `<div class="${f[2] ? 'x' : ''}"><span class="num">${esc(f[0])}</span><small>${esc(f[1])}</small></div>`).join('');
+
+// maps
+const all = [...D.maps, cm].filter(Boolean);
+let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+for (const m of all) for (const p of [...m.places, ...m.objects]) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
+const pad = 1.5; x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+const vb = `${x0} ${-y1} ${x1 - x0} ${y1 - y0}`;
+function plan(m, isCand) {
+  const P = m.places, ids = Object.keys(m.areas), aIdx = Object.fromEntries(ids.map((a, i) => [a, i]));
+  const col = a => a >= 0 && aIdx[a] !== undefined ? AREA[aIdx[a] % AREA.length] : 'var(--mute)';
+  const edges = m.edges.map(([a, b]) => `M${P[a][0]} ${-P[a][1]}L${P[b][0]} ${-P[b][1]}`).join('');
+  const places = P.map(p => `<circle class="pl" cx="${p[0]}" cy="${-p[1]}" r="${p[4] ? .42 : .2}" fill="${p[4] ? 'none' : col(p[2])}" ${p[4] === 1 ? 'stroke="var(--bad)" stroke-width="2.4" vector-effect="non-scaling-stroke"' : p[4] === 2 ? 'stroke="var(--warn)" stroke-width="2" stroke-dasharray="3 2" vector-effect="non-scaling-stroke" data-t="섬: 본 지도와 이어지지 않음, 안내 안 함"' : 'data-a="1"'}/>`).join('');
+  const stuck = P.filter(p => p[4]).map(p => `<circle cx="${p[0]}" cy="${-p[1]}" r=".16" fill="${p[4] === 2 ? 'var(--warn)' : 'var(--bad)'}"/>`).join('');
+  const objs = m.objects.map(o => { const k = OP[o[4]] ? o[4] : ''; return `<circle class="ob" cx="${o[0]}" cy="${-o[1]}" r=".22" fill="${OP[k][1]}" stroke="var(--pale)" stroke-width="1" vector-effect="non-scaling-stroke" data-t="${esc((o[2] || '라벨 없음') + ' · ' + (o[3] || '번호 없음') + ' · ' + OP[k][0])}"/>`; }).join('');
+  const gone = isCand ? D.gone.map(o => `<path class="gn" d="M${o[0] - .2} ${-o[1] - .2}l.4 .4m0 -.4l-.4 .4" stroke="var(--bad)" stroke-width="1.6" vector-effect="non-scaling-stroke" data-t="${esc((o[2] || '') + ' · ' + o[3] + ' · 후보 판에 없음')}"/>`).join('') : '';
+  const names = ids.map(a => { const [n, c, kept] = m.areas[a]; return c ? `<text class="nm" x="${c[0]}" y="${-c[1]}" font-size=".9" text-anchor="middle" fill="var(--ink)" paint-order="stroke" stroke="var(--pale)" stroke-width=".25">${esc(n || '이름 없음')}</text>` : ''; }).join('');
+  return `<svg class="plan" viewBox="${vb}" role="img" aria-label="${esc(m.version)} 평면도">
+<path class="ed" d="${edges}" stroke="var(--mute)" stroke-opacity=".55" stroke-width="1" vector-effect="non-scaling-stroke" fill="none"/>
+<g class="pls">${places}${stuck}</g><g class="obs">${objs}</g><g class="gns">${gone}</g><g class="nms" style="display:none">${names}</g></svg>`;
+}
+const cards = D.maps.map(m => [m, false]).concat(cm ? [[cm, true]] : []);
+$('maps').innerHTML = cards.map(([m, c]) => {
+  const n = m.objects.length, lab = m.objects.filter(o => o[2]).length;
+  return `<div class="map"><h3>${esc(m.version)} ${c ? '(후보)' : '(기준)'}<span>장소 ${m.places.length} · 물체 ${n}(라벨 ${lab}) · 구역 ${Object.keys(m.areas).length}</span></h3>${plan(m, c)}</div>`;
+}).join('');
+const sc = cm ? cm.components : [];
+$('mapsub').textContent = `같은 좌표에 그렸다. 점은 장소(구역별 색), 선은 걷는 길, 빨간 고리는 출구로 갈 수 없는 장소, 주황 점선 고리는 섬${sc.length > 1 ? ` (후보 판은 장소 덩어리 ${sc.join('·')}개)` : ''}. 물체 위에 올리면 라벨과 영구 번호가 보인다.`;
+$('key').innerHTML = Object.entries(OP).filter(([k]) => k).map(([k, [n, c]]) => `<span><i style="background:${c}"></i>${n}</span>`).join('') +
+  `<span><i style="border:2px solid var(--bad)"></i>출구로 못 가는 장소</span><span><i style="border:2px dashed var(--warn)"></i>섬(안내 안 함)</span><span style="color:var(--bad)">✕</span><span style="margin-left:-12px">기준 판에 있었고 후보 판에 없는 물체</span>`;
+const lay = {'l-areas': () => document.querySelectorAll('circle.pl[data-a]').forEach(e => e.style.opacity = $('l-areas').checked ? 1 : .25),
+  'l-edges': () => document.querySelectorAll('.ed').forEach(e => e.style.display = $('l-edges').checked ? '' : 'none'),
+  'l-objs': () => document.querySelectorAll('.obs').forEach(e => e.style.display = $('l-objs').checked ? '' : 'none'),
+  'l-gone': () => document.querySelectorAll('.gns').forEach(e => e.style.display = $('l-gone').checked ? '' : 'none'),
+  'l-names': () => document.querySelectorAll('.nms').forEach(e => e.style.display = $('l-names').checked ? '' : 'none')};
+let saved = {}; try { saved = JSON.parse(localStorage.getItem('pipeline-report-layers') || '{}'); } catch (e) {}
+for (const k in lay) { if (k in saved) $(k).checked = saved[k]; $(k).addEventListener('change', () => { lay[k](); try { saved[k] = $(k).checked; localStorage.setItem('pipeline-report-layers', JSON.stringify(saved)); } catch (e) {} }); lay[k](); }
+const tip = $('tip');
+$('maps').addEventListener('pointermove', e => { const t = e.target.dataset && e.target.dataset.t; if (!t) { tip.style.display = 'none'; return; }
+  tip.textContent = t; tip.style.display = 'block'; tip.style.left = Math.min(e.clientX + 12, innerWidth - 270) + 'px'; tip.style.top = (e.clientY + 14) + 'px'; });
+$('maps').addEventListener('pointerleave', () => tip.style.display = 'none');
+
+// gate
+const KO = {package: '꾸러미 해시 짝', alignment: '세션 정합', wall_edges: '벽을 넘는 새 길', exits: '출구 도달', islands: '떨어진 장소 덩어리',
+  duplicates: '겹친 물체', identity: '영구 번호 변화', objects_kept: '기준 판 물체 유지', area_names: '구역 이름 변화', localization: '위치 찾기 회귀', query_bench: '질의 벤치'};
+function detail(c) {
+  switch (c.check) {
+    case 'alignment': return `${c.session}: ${c.decision}${c.chosen_by === 'person' || c.chosen_by_person ? `, 사람이 후보 #${c.chosen} 고름` : c.chosen_by === 'localization' ? `, 위치 찾기 근거로 후보 #${c.chosen}` : ''}${c.reason ? ` (${c.reason})` : ''}${c.evidence ? ` · ${c.evidence}` : ''}`;
+    case 'wall_edges': return `새 길 ${c.new_edges}개 중 벽 넘는 것 ${c.n}`;
+    case 'exits': return `출구로 못 가는 장소 ${c.places_without_exit} (기준 판 ${c.base})`;
+    case 'islands': return `장소 덩어리 ${(c.parts || []).join(' · ')}` + ((c.marked || []).length ? ` · 섬으로 표시(안내 안 함): ${c.marked.map(m => `${m.places}곳 (${m.xy.join(', ')})`).join(', ')}` : '');
+    case 'objects_kept': return `기준 판 물체 ${c.base}개 중 사라짐 ${c.gone}`;
+    case 'duplicates': return `${c.n} (기준 판 ${c.base})`;
+    case 'identity': return Object.entries(c.counts || {}).map(([k, v]) => `${(OP[k] || [k])[0] === '번호 없음' ? k : (OP[k] || [k === 'gone' ? '사라짐' : k])[0]} ${v}`).join(' · ');
+    case 'localization': return c.result ? c.result.walks.map(w => `${w.localized}, 튐 ${w.jumps_over_1m}`).join('; ') : '';
+    case 'query_bench': return c.reason === 'not run' ? '돌리지 않음' : c.result ? Object.entries(c.result.summary).map(([k, v]) => `${({count: '개수', nearest: '가장 가까운 것', walk: '걷는 거리', guide: '안내 가능'})[k] || k} ${v.agree}`).join(' · ') + (c.result.failed.walk || []).map(w => ` · ${w.q}: ${w.base} → ${w.cand} m`).join('') : '';
+    case 'package': return (c.problems || []).length ? c.problems.join(', ') : '맞음';
+    default: return c.reason || '';
+  }
+}
+$('gsub').textContent = G.ok === null ? '관문을 아직 돌리지 않았다.' : `막는 검사(block)가 하나라도 실패하면 발행할 수 없다. 경고(warn)는 지휘자가 보고 정한다.`;
+$('gate').innerHTML = (G.checks || []).map(c => `<div class="chk ${c.ok ? 'ok' : 'no'} ${c.level}"><span class="m">${c.ok ? '✓' : c.level === 'block' ? '✕' : '!'}</span><span>${esc(KO[c.check] || c.check)}<span class="lvl">${c.level === 'block' ? '막음' : '경고'}</span></span><small>${esc(detail(c))}</small></div>`).join('');
+
+// walks
+$('walks').innerHTML = (D.walks || []).map((w, i) => !w ? '' : `<div class="big">
+<div><span class="num">${esc(w.localized)}</span><small>위치를 찾은 갱신</small></div>
+<div><span class="num">${esc(w.first_s)} s</span><small>첫 맞춤까지</small></div>
+<div><span class="num">${esc(w.jumps_over_1m)}</span><small>1 m 넘게 튄 횟수</small></div>
+<div><span class="num">${esc(w.on_map_m_median_90_max[1])} m</span><small>바닥에서 떨어진 거리 p90</small></div></div>
+<p class="note">걷기 ${i + 1}: 갱신 ${esc(w.updates)}번, 바닥에서 떨어진 거리 중앙 ${esc(w.on_map_m_median_90_max[0])} m · 최대 ${esc(w.on_map_m_median_90_max[2])} m. 통과 기준: 위치 찾음 90% 이상, 첫 맞춤 15 s 이내, 튐 분당 1번 이하, p90 1 m 이하.</p>`).join('') || '<p class="note">걷기를 지정하지 않았다.</p>';
+
+// steps
+const mx = Math.max(...D.steps.map(s => s.sec || 0), 1);
+$('ssub').textContent = `합 ${Math.round(total)} s. 회색은 노트북, 파랑은 hydra-dev 컨테이너, 빨강은 실패.`;
+$('steps').innerHTML = D.steps.map(s => `<div class="row"><span class="n" title="${esc(s.name)}">${esc(s.name)}</span><span class="bar"><b class="${s.state === 'failed' ? 'f' : s.where === 'container' ? '' : 'c'}" style="width:${Math.max(.6, 100 * (s.sec || 0) / mx)}%"></b></span><span class="v">${s.state === 'done' ? (s.sec ?? 0) + ' s' : esc(s.state)}</span></div>${s.error ? `<div class="note" style="margin:0 0 4px">${esc(s.error)}</div>` : ''}`).join('');
+
+// judge + alignment
+$('judge').innerHTML = Object.entries(D.judge).map(([n, j]) => `<li><b>${esc(n)}</b> · ${j.usable ? '쓸 수 있음' : '못 씀: ' + esc((j.why || []).join(', '))}${(D.accepted.held || {})[n] ? ' · 보류: ' + esc(D.accepted.held[n]) : ''}</li>`).join('');
+$('align').innerHTML = Object.entries(D.alignment).map(([n, a]) => {
+  const th = (a.thresholds || {}).MIN_R2S ?? .7;
+  return `<p class="note" style="color:var(--ink)"><b>${esc(n)}</b>: ${esc(a.decision)}${a.forced ? ` → 사람이 #${a.chosen} 고름` : ''}${a.reason ? ' · ' + esc(a.reason) : ''}</p>
+${a.evidence ? `<p class="note">위치 찾기 근거: 세션 bag을 기준 판 위치 지도에서 다시 찾음 (${esc(a.evidence.localized_fresh)}/${esc(a.evidence.updates)} 갱신). ${esc(a.evidence.reason)}. 오른쪽 열은 후보가 놓은 궤적과 찾은 위치의 중앙 거리.</p>` : ''}
+<div class="cands"><div class="cand head"><span>#</span><span>기준→세션</span><span>회전 · 이동</span><span>${a.evidence ? '위치 찾기와 차이' : '중앙 거리'}</span></div>` +
+  a.candidates.map((c, i) => { const ev = a.evidence && a.evidence.candidates[i]; return `<div class="cand ${a.chosen === i ? 'pick' : ''}"><span>${i}</span><span class="bar"><b style="width:${100 * c.r2s_inlier}%"></b><u style="left:${100 * th}%"></u></span><span>${esc(c.yaw_deg)}° · ${esc(Math.hypot(c.shift_m[0], c.shift_m[1]).toFixed(1))} m</span><span>${ev ? esc(ev.median_m) + ' m' + (ev.agree ? ' ✓' : '') : esc(c.median_dist_m) + ' m'}</span></div>`; }).join('') + '</div>';
+}).join('');
+// person's check of the new objects
+const C = D.check;
+if (C) {
+  $('check').hidden = false;
+  const n = C.counts;
+  $('csub').textContent = `기준 판에서 사람이 확인한 물체 ${n.base}개는 그대로 이어받았다. 새 세션에서 융합한 물체를 그 물체들과, 기준 판 확인에서 지운 물체들과 맞춰 보고 남은 것만 여기 있다. 결정하지 않은 물체는 후보 판에 넣지 않는다.`;
+  $('cflow').innerHTML = [[n.seen + n.removed + n.pending, '새 세션에서 본 물체'], [n.seen, '기준 판 물체와 같음 (다시 봄)'], [n.removed, '기준 판 확인에서 지운 것과 같음'], [n.pending, '사람이 볼 것']]
+    .map(f => `<div><span class="num">${f[0]}</span>${f[1]}</div>`).join('');
+  const key = 'pipeline-check-' + D.candidate;
+  let dec = {}; try { dec = JSON.parse(localStorage.getItem(key) || '{}'); } catch (e) {}
+  for (const p of C.pending) if (p.decision != null && !(p.symbol in dec)) dec[p.symbol] = p.decision;
+  const SRC = {ov: '열린 어휘 융합', hydra: 'Hydra 물체'};
+  $('cards').innerHTML = C.pending.map(p => `<div class="card" id="c-${esc(p.symbol)}">
+${p.img ? `<img src="${p.img}" alt="${esc(p.label)} 후보" loading="lazy">` : '<div class="noimg">잘 보이는 장면을 찾지 못함</div>'}
+<div class="b"><b>${esc(p.symbol)} · ${esc(p.label || '라벨 없음')}</b>
+<small>${esc(SRC[p.source] || p.source)}${p.n_obs ? ` · ${esc(p.n_obs)}장에서 봄` : ''} · 크기 ${esc(p.size.join('×'))} m${(p.top3 || []).length ? ` · 후보 ${esc(p.top3.join(', '))}` : ''}</small>
+${p.hint ? `<small>기준 판 ${esc(p.hint.near)} (${esc(p.hint.label)})에서 ${esc(p.hint.dist_m)} m</small>` : ''}
+<div class="seg"><button type="button" class="k" data-s="${esc(p.symbol)}" data-v="keep">넣기</button><button type="button" class="r" data-s="${esc(p.symbol)}" data-v="remove">지우기</button></div>
+<input id="l-${esc(p.symbol)}" data-s="${esc(p.symbol)}" placeholder="라벨 고치기 (넣을 때)" autocomplete="off"></div></div>`).join('');
+  function show() {
+    for (const p of C.pending) {
+      const d = dec[p.symbol], v = d == null ? null : (d === 'remove' ? 'remove' : 'keep');
+      const card = document.getElementById('c-' + p.symbol);
+      card.className = 'card' + (v === 'keep' ? ' k' : v === 'remove' ? ' r' : '');
+      card.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+      const inp = document.getElementById('l-' + p.symbol);
+      if (document.activeElement !== inp) inp.value = d && typeof d === 'object' ? d.label : '';
+    }
+    const done = C.pending.filter(p => dec[p.symbol] != null).length;
+    $('cstat').textContent = `${done} / ${C.pending.length} 결정함` + (C.decisions ? ` · 흐름 설정의 object_checks: ${C.decisions}` : ' · 복사한 결정을 파일로 저장하고 흐름 설정 object_checks에 적으면 다음 실행에 들어간다');
+    $('out').value = JSON.stringify(dec, null, 1);
+    try { localStorage.setItem(key, JSON.stringify(dec)); } catch (e) {}
+  }
+  $('cards').addEventListener('click', e => { const b = e.target.closest('button[data-s]'); if (!b) return;
+    const s = b.dataset.s, cur = dec[s], lab = document.getElementById('l-' + s).value.trim();
+    if (b.dataset.v === 'remove') dec[s] = cur === 'remove' ? undefined : 'remove';
+    else dec[s] = cur != null && cur !== 'remove' ? undefined : (lab ? {label: lab} : 'keep');
+    if (dec[s] === undefined) delete dec[s];
+    show(); });
+  $('cards').addEventListener('input', e => { const s = e.target.dataset.s; if (!s) return; const lab = e.target.value.trim();
+    dec[s] = lab ? {label: lab} : 'keep'; show(); });
+  $('copy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('out').value); $('cstat').textContent = '복사했다'; } catch (e) { $('out').select(); $('cstat').textContent = '아래 글을 직접 복사한다'; } });
+  show();
+}
+}
+</script>
+</body>
+</html>

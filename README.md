@@ -24,6 +24,7 @@ Producing and merging scene graphs stays in hydra-observation-ws.
     vlmbaseline/maps/     map version packages: build, verify, open, blocks carried between versions (stage 4);
                           persistent object ids, decisions, scope carried, incremental augmentation, gate (stage 6)
                           the after-mission flow from uploads to a gated candidate, resumable (stage 7, pipeline.py)
+                          checked objects carried, alignment evidence, islands, question bench, report page (stage 8)
     vlmbaseline/sessions/ session bundles: per-task judgement of what was recorded, resumable upload (stage 5)
     vlmbaseline/bench/    VLM benchmark (object naming, descriptions, scene QA)
     docs/                 export format, design notes
@@ -125,7 +126,7 @@ unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (w
 small models and rules: [docs/bench_2026-12-02_small_models.md](docs/bench_2026-12-02_small_models.md);
 several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md),
 [docs/bench_2026-12-15_multiuser_stage3.md](docs/bench_2026-12-15_multiuser_stage3.md) (on the device),
-[docs/bench_2026-12-15_multiuser_stage4.md](docs/bench_2026-12-15_multiuser_stage4.md) (map versions), [docs/bench_2026-12-15_multiuser_stage5.md](docs/bench_2026-12-15_multiuser_stage5.md) (session bundles, uploads, concurrent recordings, alignment candidates), [docs/bench_2026-12-16_multiuser_stage6.md](docs/bench_2026-12-16_multiuser_stage6.md) (persistent ids, carrying, gate), [docs/bench_2026-12-16_multiuser_stage7.md](docs/bench_2026-12-16_multiuser_stage7.md) (after-mission flow).
+[docs/bench_2026-12-15_multiuser_stage4.md](docs/bench_2026-12-15_multiuser_stage4.md) (map versions), [docs/bench_2026-12-15_multiuser_stage5.md](docs/bench_2026-12-15_multiuser_stage5.md) (session bundles, uploads, concurrent recordings, alignment candidates), [docs/bench_2026-12-16_multiuser_stage6.md](docs/bench_2026-12-16_multiuser_stage6.md) (persistent ids, carrying, gate), [docs/bench_2026-12-16_multiuser_stage7.md](docs/bench_2026-12-16_multiuser_stage7.md) (after-mission flow), [docs/bench_2026-12-16_multiuser_stage8.md](docs/bench_2026-12-16_multiuser_stage8.md) (candidate through the gate).
 
 ## Licenses
 

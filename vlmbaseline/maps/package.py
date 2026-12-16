@@ -59,7 +59,8 @@ def _put(src, dst, link):
     shutil.copyfile(src, dst)
 
 
-def build(root, version, db, align, export, aug, base=None, link=False, identity=None, reviews=None):
+def build(root, version, db, align, export, aug, base=None, link=False, identity=None, reviews=None,
+          objects_check=None, removed_objects=None):
     """Make maps/<version> from the files of a version; the manifest last (a package without one is not finished).
     link: the database hard-linked, not copied (saves the disk; but a database written in place later, as RTAB-Map may
     do on close, then no longer matches the manifest and the package stops opening)."""
@@ -76,7 +77,8 @@ def build(root, version, db, align, export, aug, base=None, link=False, identity
     for f in AUG_FILES:
         if (Path(aug) / f).exists():
             _put(Path(aug) / f, tmp / "augmented" / f, False)
-    for name, src in (("identity.json", identity), ("reviews.json", reviews)):
+    for name, src in (("identity.json", identity), ("reviews.json", reviews), ("objects_check.json", objects_check),
+                      ("removed_objects.json", removed_objects)):
         if src is not None:
             _put(Path(src), tmp / name, False)
     db_sha = sha256(tmp / "rtabmap.db")

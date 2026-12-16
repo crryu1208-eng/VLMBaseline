@@ -59,6 +59,10 @@ def action_of(o):
     return act
 SKIP_LANDMARK = {"book", "paper", "sticky note", "document", "folder", "ceiling light"}
 NO_WAY = "막힌 곳 때문에 갈 수 있는 길이 없습니다"
+ISLAND = "본 지도와 이어지지 않은 곳이라 안내할 수 없습니다"
+# a piece of the place graph apart from the main one and this small is an island (6.13): left out of where the user
+# is placed, never a goal; a person decides about it (the gate lists them)
+ISLAND_MAX = 10
 
 
 class Blocks:
@@ -145,6 +149,23 @@ class SpatialIndex:
         self.pose = None  # (x, y, yaw) of the user, set by set_pose(); enables around_me / guide_me
         self.rally_at = None  # the rally point set in the conversation (mission.rally_plan): {'kind', 'ref', 'name'}
         self.blocks = Blocks()  # blocked passages: no route enters their places
+        self.islands = self._islands()
+
+    def _islands(self):
+        seen, comps = set(), []
+        for s in self.adj:
+            if s in seen:
+                continue
+            stack, comp = [s], set()
+            while stack:
+                u = stack.pop()
+                if u not in comp:
+                    comp.add(u)
+                    stack.extend(v for v, _ in self.adj[u] if v not in comp)
+            seen |= comp
+            comps.append(comp)
+        comps.sort(key=len, reverse=True)
+        return frozenset(p for c in comps[1:] if len(c) <= ISLAND_MAX for p in c)
 
     def set_pose(self, x, y, yaw):
         """User position (m, world) and heading (radians from the world x axis)."""
@@ -205,6 +226,8 @@ class SpatialIndex:
     def _no_way(self, src, place, **out):
         """A goal place not reached from src: 'blocked' when the blocks are why (the place is closed, or it is
         reached when they are ignored); never a route through them."""
+        if place in self.islands:
+            return {**out, "reachable": False, "island": True, "error": ISLAND}
         blocked = place in self.blocks.closed_places() or place in self._dijkstra(src, closed=())[0]
         return {**out, "reachable": False, **({"blocked": True, "error": NO_WAY} if blocked else {})}
 
@@ -242,9 +265,9 @@ class SpatialIndex:
                                t_obs, map_version)
 
     def _pose_place(self, pose=None):
-        """Graph place closest to the user (or to pose; only places with edges, so routes exist)."""
+        """Graph place closest to the user (or to pose; only places with edges, so routes exist; not an island)."""
         x, y, _ = pose if pose is not None else self.pose
-        ids = [p for p in self.adj]
+        ids = [p for p in self.adj if p not in self.islands] or list(self.adj)
         c = np.array([self.place[p].center[:2] for p in ids])
         return ids[int(np.linalg.norm(c - [x, y], axis=1).argmin())]
 

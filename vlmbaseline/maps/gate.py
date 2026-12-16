@@ -2,14 +2,18 @@
 
   package        every file whole, the database and its alignment a pair (package.verify)
   alignment      each session aligned into it was accepted, or a person picked its candidate (--candidate N;
-                 kept as chosen_by_person), not held (alignment_report.json of align_sessions.py)
+                 kept as chosen_by: person, or localization when maps/evidence.py picked it), not held (alignment_report.json of align_sessions.py)
   wall_edges     new place-graph edges (not in the base version) that leave the floor for more than WALL_M: the
                  floor is the places' boundary polygons widened by FLOOR_PAD (existing edges of lab_03 and library
                  leave it by 0.46 m at most); such an edge is a walk through a wall
-  exits          places from which no exit can be walked to; more than in the base version blocks
-  islands        parts of the place graph not joined to the largest one (6.13: shown apart, no guidance across)
+  exits          places from which no exit can be walked to, islands left out; more than in the base version blocks
+  islands        parts of the place graph not joined to the largest one (6.13). Those of at most ISLAND_MAX places
+                 are marked islands (spatial/tools.py): no user is placed on one and none is a goal ("본 지도와
+                 이어지지 않은 곳"); listed with where they are for a person to look at
   duplicates     same-label objects closer than DUP_M (a merge that did not happen)
   identity       objects kept / new / merged / split / gone / held (identity.json): many changes = look first
+  objects_kept   more than GONE_BLOCK of the base version's objects gone blocks
+  objects_pending  new objects not yet decided by a person (objects_check.json): they are left out
   area_names     areas whose name changed against the base version (by shared places)
   localization   replaying earlier walks on the new map (6.9) and the question bench: not run here; give their
                  results with --extra, else they are 'not run' (a warning: the leader decides)
@@ -36,6 +40,7 @@ WALL_M = 0.5
 SAME_EDGE_M = 0.5
 DUP_M = 0.5
 CHANGE_SHARE = 0.1  # identity changes (merge, split, gone, hold) over this share of the objects: a warning
+GONE_BLOCK = 0.5  # share of the base version's objects gone that blocks
 
 
 def floor_grid(scene, pad=FLOOR_PAD, cell=CELL):
@@ -173,7 +178,9 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
     for r in alignment or []:
         add("alignment", r.get("decision") == "accept" or (r.get("forced") and r.get("chosen") is not None), "block",
             session=r.get("session"), decision=r.get("decision"), reason=r.get("reason"),
-            chosen_by_person=bool(r.get("forced")), chosen=r.get("chosen"))
+            chosen_by=(("localization" if (r.get("evidence") or {}).get("picked") == r.get("chosen") else "person")
+                       if r.get("forced") else None), chosen=r.get("chosen"),
+            **({"evidence": r["evidence"].get("reason")} if r.get("evidence") else {}))
     grid = floor_grid(idx.s)
     ne = new_edges(idx, base)
     walls = []
@@ -183,11 +190,16 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
             if m > WALL_M:
                 walls.append({"edge": [a, b], "off_floor_m": round(m, 2)})
     add("wall_edges", not walls, "block", new_edges=len(ne), through_walls=walls[:10], n=len(walls))
-    ne_now = no_exit(idx)
-    ne_base = no_exit(base) if base else []
+    # places marked as islands (small pieces apart from the main graph, spatial/tools.py) are never where a user is
+    # placed nor a goal: they are a person's to look at (warn), not places left without a way out
+    ne_now = [p for p in no_exit(idx) if p not in idx.islands]
+    ne_base = [p for p in no_exit(base) if p not in base.islands] if base else []
     add("exits", len(ne_now) <= len(ne_base), "block", places_without_exit=len(ne_now), base=len(ne_base))
     comps = components(idx)
-    add("islands", len(comps) <= 1, "warn", parts=[len(c) for c in comps[:6]])
+    isl = [c for c in comps[1:] if c <= idx.islands]
+    add("islands", len(comps) <= 1, "warn", parts=[len(c) for c in comps[:6]], marked=[
+        {"places": len(c), "xy": [round(float(v), 1) for v in np.mean([idx.place[p].center[:2] for p in c], axis=0)]}
+        for c in isl])
     dup, dup_b = duplicates(idx), (duplicates(base) if base else [])
     add("duplicates", len(dup) <= len(dup_b) + 2, "warn", n=len(dup), base=len(dup_b), pairs=dup[:10])
     ident = pkg / "identity.json"
@@ -195,8 +207,17 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
         c = json.loads(ident.read_text()).get("counts") or {}
         ch = sum(c.get(k, 0) for k in ("merge", "split", "gone", "hold"))
         add("identity", ch <= CHANGE_SHARE * max(1, len(idx.s.objects)), "warn", counts=c)
+        # most of the base version's objects gone: what users look for would vanish (a step left out, e.g. the
+        # open-vocabulary objects not made): blocks, the leader may still publish with a reason
+        nb = len(base.s.objects) if base else 0
+        add("objects_kept", not nb or c.get("gone", 0) <= GONE_BLOCK * nb, "block", gone=c.get("gone", 0), base=nb)
     else:
         add("identity", False, "warn", reason="identity.json 없음")
+    oc = pkg / "objects_check.json"  # objects new in this version left to a person (maps/objects.py)
+    if oc.exists():
+        rows = [r for r in json.loads(oc.read_text())["objects"] if r["result"] == "pending"]
+        left = [r["symbol"] for r in rows if "decision" not in r]
+        add("objects_pending", not left, "warn", pending=len(rows), undecided=len(left), symbols=left[:20])
     names = area_names(idx, base)
     add("area_names", not names, "warn", changed=names)
     for k in ("localization", "query_bench"):

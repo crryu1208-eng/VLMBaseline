@@ -4,11 +4,16 @@
              rebuilt (bag) go on, the others are named with why
   align:<s>  each session aligned to the reference (the session(s) the base version was built from), several
              candidates, accepted or held (hydra-realtime align_sessions.py)                         [container]
+  evidence:<s> a held session (with a base version, no person's pick): its own bag localized in the base version's
+             map; the candidate the localized poses agree with is written as its alignment (maps/evidence.py)
   choose     the accepted sessions; held ones are left out (6.13: an island waits for a person)
   merge      one scene graph of the reference and the accepted sessions; sessions recorded at the same time are
              played one after the other (merge_sessions.sh, replay_sessions.py)               [container, GPU]
-  ov         (cfg ov) open-vocabulary objects of every session fused into the merged graph (ov_session.py: extract
-             per session, fuse); unchecked by a person: the gate's identity check says how much changed [container]
+  ov         (cfg ov) open-vocabulary objects. With a base version: only the new sessions' keyframes are fused
+             (ov_session.py extract, or the session's ov/kf made before; fuse into ov_new/) and `objects` carries the
+             base version's checked objects and checks the new ones against them and against what its check removed
+             (maps/objects.py): only what is really new is left to a person (cfg object_checks: their decisions).
+             Without one: every session fused into the merged graph and exported again           [container, GPU]
   export     keyframes and the graph as the export the server reads (export_keyframes.py)            [container]
   locmap     the localization map of all the sessions' bags (scripts/build_map.sh)                   [container]
   align_db   the per-node corrections of that map to the export (live/align.py)
@@ -19,7 +24,8 @@
   package    the candidate package (package.py)
   regress:<w>  each walk of cfg walks localized in the candidate (localize_bag.sh) and benchmarked (bench_live.py):
              localized share, first fix, jumps, distance off the floor                               [container]
-  gate       the checks before publishing (gate.py), the regression results included
+  gate       the checks before publishing (gate.py), the regression results and the question bench (querybench.py:
+             the base version's questions answered by both versions' tools) included
 Publishing stays the leader's: POST /api/maps/publish.
 
 Every step records its state in <work>/pipeline.json with a fingerprint of its inputs (the files' paths, sizes and
@@ -37,7 +43,10 @@ cfg.json: {"candidate": "lab_03-v2", "scene": "lab_03", "work": ".../hydra_data/
            "maps": "outputs/maps", "base": "lab_03-v1", "reference": {"session": ".../realtime/lab_03",
            "map": "rebuilt/levelled"}, "sessions": [".../uploads/B/lab_02"], "walks": [".../realtime/lab_03/bag"],
            "ov": false, "describe": false, "reviews": null, "align": ".../lab_03_align_db.json" (optional),
-           "choose": {"lab_02": 0}  (optional: a person's pick of a held alignment's candidate, by its index)}
+           "choose": {"lab_02": 0}  (optional: a person's pick of a held alignment's candidate, by its index),
+           "object_checks": ".../checks.json"  (optional: {symbol: "keep" | "remove" | {"label": word}}),
+           "base_record": "data/lab_03"  (optional: the export with the base version's check files, when its
+                                          package has no removed_objects.json)}
 """
 from __future__ import annotations
 
@@ -55,7 +64,9 @@ HOST_DATA, BOX_DATA = "/home/etri/hydra_data", "/root/data"
 HOST_WS, BOX_WS = "/home/etri/hydra_ws", "/root/hydra_ws"
 RT = f"{BOX_WS}/src/hydra-realtime/realtime"
 CONTAINER = "hydra-dev"
-TOOLS = "/tmp/vlmlive"  # this repository's live/ and scripts/ copied into the container
+TOOLS = "/tmp/vlmlive"
+OVENV = f"PYTHONPATH=$PYTHONPATH:{BOX_DATA}/ov_bench/.venv/lib/python3.12/site-packages"  # as rt.launch.yaml ov_objects
+# TOOLS: this repository's live/ and scripts copied into the container
 REPO = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
@@ -166,6 +177,7 @@ class Pipeline:
                             + (f" --candidate {int(pick)}" if pick is not None else ""),
                             [Path(s) / "rebuilt/levelled/hydra/backend/mesh.ply"],
                             [d / f"aligned_to_{ref_name}/alignment_report.json"]))
+            out += self.evidence_steps(Path(s).name, d, pick)
         out.append(Step("choose", "host", self.choose, [w / "judge.json"], [w / "accepted.json"]))
         acc = self.accepted()
         merged = w / "merged"
@@ -173,17 +185,6 @@ class Pipeline:
                                   for n in acc]
         out.append(Step("merge", "container", f"rm -rf {self.box(merged)} && bash {RT}/merge_sessions.sh {self.box(merged)} "
                         + " ".join(srcs), [w / "accepted.json"], [merged / "hydra/backend/dsg_with_mesh.json"]))
-        if c.get("ov"):
-            kf = []
-            for n, s in [(ref_name, self.ref)] + [(n, w / "sessions" / n) for n in acc]:
-                obs = s / "rebuilt/levelled/observations" if n == ref_name else s / f"aligned_to_{ref_name}/observations"
-                k = w / "ov" / n
-                kf.append(self.box(k))
-                out.append(Step(f"ov_extract:{n}", "container", f"rm -rf {self.box(k)} && python3 {RT}/ov_session.py "
-                                f"extract {self.box(obs)} {self.box(s / 'labels')} {self.box(k)}", [obs], [k / "timing.jsonl"]))
-            out.append(Step("ov_fuse", "container", f"python3 {RT}/ov_session.py fuse "
-                            f"{self.box(merged / 'merged_poses/frames.jsonl')} {','.join(kf)} {self.box(merged / 'hydra/backend')}",
-                            [merged / "hydra/backend/dsg_with_mesh.json"], [merged / "hydra/backend/ov_summary.json"]))
         ex = w / "export"
         out.append(Step("export", "container", f"rm -rf {self.box(ex)} && python3 {RT}/export_keyframes.py {self.box(merged)} "
                         f"{self.box(merged / 'merged_poses/frames.jsonl')} {self.box(ex)}",
@@ -197,6 +198,36 @@ class Pipeline:
                             + " ".join(bags), [w / "accepted.json"], [loc / "map.db", loc / "map_poses.txt"]))
         out.append(Step("align_db", "host", self.align_db, [loc / "map.db", ex / "hydra/backend/dsg.json"],
                         [w / "align.json"]))
+        carry = c.get("ov") and c.get("base")  # the base version's checked objects carried (maps/objects.py)
+        if c.get("ov"):
+            kf = []
+            news = [(n, w / "sessions" / n) for n in acc]
+            for n, s in (news if carry else [(ref_name, self.ref)] + news):
+                obs = s / "rebuilt/levelled/observations" if n == ref_name else s / f"aligned_to_{ref_name}/observations"
+                had = (Path(s) / "ov/kf") if n == ref_name else (w / "sessions" / n / "bag").resolve().parent / "ov/kf"
+                if had.is_dir() and any(had.glob("kf_*.npz")):  # extracted before (keyframe masks do not depend on poses)
+                    kf.append(self.box(had.resolve()))
+                    continue
+                k = w / "ov" / n
+                kf.append(self.box(k))
+                out.append(Step(f"ov_extract:{n}", "container", f"rm -rf {self.box(k)} && {OVENV} python3 {RT}/ov_session.py "
+                                f"extract {self.box(obs)} {self.box(s / 'labels/efficientvit')} {self.box(k)}", [obs],
+                                [k / "timing.jsonl"]))
+            fo = w / "ov_new" if carry else merged / "hydra/backend"
+            out.append(Step("ov_fuse", "container", f"{OVENV} python3 {RT}/ov_session.py fuse "
+                            f"{self.box(merged / 'merged_poses/frames.jsonl')} {','.join(kf)} "
+                            f"{self.box(merged / 'hydra/backend')}" + (f" {self.box(fo)}" if carry else ""),
+                            [merged / "hydra/backend/dsg_with_mesh.json"], [fo / "ov_summary.json"]))
+            if carry:
+                out.append(Step("objects", "host", self.objects, [ex / "hydra/backend/dsg.json", fo / "dsg.json"]
+                                + ([c["object_checks"]] if c.get("object_checks") else [])
+                                + ([c["base_record"]] if c.get("base_record") else []),
+                                [w / "objects/objects_check.json"]))
+                ex = w / "objects"
+            else:  # the merged graph changed: exported again
+                out.append(Step("export_ov", "container", f"rm -rf {self.box(ex)} && python3 {RT}/export_keyframes.py "
+                                f"{self.box(merged)} {self.box(merged / 'merged_poses/frames.jsonl')} {self.box(ex)}",
+                                [merged / "hydra/backend/ov_summary.json"], [ex / "hydra/backend/dsg.json"]))
         base = self.maps / c["base"] if c.get("base") else None
         out.append(Step("identity", "host", self.identity, [ex / "hydra/backend/dsg.json"] + ([base] if base else []),
                         [w / "identity.json"]))
@@ -216,6 +247,37 @@ class Pipeline:
         out.append(Step("gate", "host", self.gate, [pkg / "manifest.json"] + [w / f"regress/{i}/poses.jsonl"
                         for i in range(len(c.get("walks", [])))], [pkg / "gate.json"]))
         return out
+
+    def evidence_steps(self, n, d, pick):
+        """A held alignment (no person's pick): its bag localized in the base version's map, and the candidate that
+        agrees with it written as the alignment (maps/evidence.py)."""
+        c, ref_name = self.cfg, self.ref.name
+        rep = self._read(f"sessions/{n}/aligned_to_{ref_name}/alignment_report.json")
+        if pick is not None or not c.get("base") or not rep or (rep.get("decision") != "hold" and not
+                                                               (self.work / f"sessions/{n}/evidence.json").exists()):
+            return []
+        base, e = self.maps / c["base"], self.work / f"evidence/{n}"
+        out = [Step(f"evidence:{n}", "container",
+                    f"rm -rf {self.box(e)} && bash {TOOLS}/localize_bag.sh {self.box(base / 'rtabmap.db')} "
+                    f"{self.box(d / 'bag')} {self.box(base / 'align.json')} {self.box(e)} {c.get('rate', 1.0)}",
+                    [base / "manifest.json"], [e / "poses.jsonl"]),
+               Step(f"evidence_judge:{n}", "host", lambda: self.evidence_judge(n), [e / "poses.jsonl"],
+                    [d / "evidence.json"])]
+        ev = self._read(f"sessions/{n}/evidence.json") or {}
+        if ev.get("picked") is not None:
+            out.append(Step(f"realign:{n}", "container",
+                            f"python3 {RT}/align_sessions.py {self.box(self.ref)} {self.box(d)} --ref-map {self.ref_map} "
+                            f"--map rebuilt/levelled --candidate {int(ev['picked'])}", [d / "evidence.json"],
+                            [d / f"aligned_to_{ref_name}/observations/frames.jsonl"]))
+        return out
+
+    def evidence_judge(self, n):
+        from vlmbaseline.maps.evidence import judge
+        d = self.work / "sessions" / n
+        rep = json.loads((d / f"aligned_to_{self.ref.name}/alignment_report.json").read_text())
+        r = judge(rep, d / "rebuilt/levelled/observations/frames.jsonl", self.work / f"evidence/{n}/poses.jsonl")
+        r["alignment_reason"] = rep.get("reason")
+        (d / "evidence.json").write_text(json.dumps(r, ensure_ascii=False, indent=1))
 
     # ------------------------------------------------------------ in-process steps
     def judge(self):
@@ -238,14 +300,33 @@ class Pipeline:
         for s in self.usable():
             n = Path(s).name
             r = self._read(f"sessions/{n}/aligned_to_{self.ref.name}/alignment_report.json", {})
+            ev = self._read(f"sessions/{n}/evidence.json") or {}
             if r.get("decision") == "accept" or (r.get("forced") and r.get("chosen") is not None):
                 acc.append(n)
             else:
-                held[n] = r.get("reason") or "no report"
+                held[n] = (r.get("reason") or "no report") + (f"; 위치 찾기 근거: {ev['reason']}" if ev else "")
         (self.work / "accepted.json").write_text(json.dumps({"accepted": acc, "held": held}, ensure_ascii=False,
                                                             indent=1))
         if not acc and not self.cfg.get("allow_reference_only"):
             raise RuntimeError(f"정합된 세션이 없습니다: {held}")
+
+    def export(self):
+        """The export the candidate is made from: with carried objects (cfg ov and base) the objects step's."""
+        return self.work / ("objects" if self.cfg.get("ov") and self.cfg.get("base") else "export")
+
+    def objects(self):
+        from vlmbaseline.maps import objects as OB
+        base = self.maps / self.cfg["base"]
+        rec = base / "removed_objects.json"
+        if not rec.exists():  # a base package made without it: what its check removed, from its source export
+            if not self.cfg.get("base_record"):
+                raise RuntimeError(f"{base.name}에 removed_objects.json이 없습니다: cfg base_record에 확인 기록이 있는 "
+                                   "export를 적으세요")
+            rec = self.work / "base_removed.json"
+            rec.write_text(json.dumps(OB.removed_record(self.cfg["base_record"]), ensure_ascii=False))
+        r = OB.build(self.work / "export", base / "export", self.work / "ov_new/dsg.json", self.work / "objects",
+                     self.work / "ov_new/ov_objects.json", self.cfg.get("object_checks"), rec)
+        (self.work / "objects_summary.json").write_text(json.dumps(r["counts"], ensure_ascii=False))
 
     def given_locmap(self):
         loc = self.work / "locmap"
@@ -264,7 +345,7 @@ class Pipeline:
     def identity(self):
         from vlmbaseline.maps import identity as I
         from vlmbaseline.scene import load_export
-        s = load_export(self.work / "export")
+        s = load_export(self.export())
         base = self.maps / self.cfg["base"] if self.cfg.get("base") else None
         if base is None or not (base / "identity.json").exists():
             r = I.first(s, self.cfg["candidate"])
@@ -280,7 +361,7 @@ class Pipeline:
         from vlmbaseline.spatial.tools import SpatialIndex
         out = self.work / "augmented"
         out.mkdir(parents=True, exist_ok=True)
-        s = load_export(self.work / "export")
+        s = load_export(self.export())
         ident = json.loads((self.work / "identity.json").read_text())
         base = self.maps / self.cfg["base"] if self.cfg.get("base") else None
         if base is not None:
@@ -303,7 +384,7 @@ class Pipeline:
         (out / "kept.json").write_text(json.dumps(p["kept"], ensure_ascii=False))
         res = {}
         if self.cfg.get("describe") and p["jobs"]:
-            self._py(["-m", "vlmbaseline.augment.describe_objects", str(self.work / "export"), "--jobs",
+            self._py(["-m", "vlmbaseline.augment.describe_objects", str(self.export()), "--jobs",
                       str(out / "jobs.json"), "--out", str(out)])
             res = json.loads((out / "objects_vlm.jobs.json").read_text())
         objs, names = A.merge(p["kept"], res, p["jobs"], aug)
@@ -323,7 +404,7 @@ class Pipeline:
             f = self.maps / v / "identity.json"
             if f.exists():
                 ids.add(json.loads(f.read_text()))
-        r = R.carry(ids, ds, self.cfg["candidate"], load_export(self.work / "export"))
+        r = R.carry(ids, ds, self.cfg["candidate"], load_export(self.export()))
         (self.work / "reviews.json").write_text(json.dumps(r, ensure_ascii=False, indent=1))
 
     def package(self):
@@ -333,8 +414,10 @@ class Pipeline:
         if pkg.exists():  # made by an earlier run of this step with other inputs: made again
             shutil.rmtree(pkg)
         build(self.maps, self.cfg["candidate"], self.work / "locmap/map.db", self.work / "align.json",
-              self.work / "export", self.work / "augmented", base=self.cfg.get("base"), link=True,
-              identity=self.work / "identity.json", reviews=self.work / "reviews.json")
+              self.export(), self.work / "augmented", base=self.cfg.get("base"), link=True,
+              identity=self.work / "identity.json", reviews=self.work / "reviews.json",
+              objects_check=oc if (oc := self.export() / "objects_check.json").exists() else None,
+              removed_objects=rm if (rm := self.export() / "removed_objects.json").exists() else None)
 
     def gate(self):
         from vlmbaseline.maps import gate as G
@@ -352,10 +435,15 @@ class Pipeline:
                   and s["jumps_over_1m"] <= LOC_JUMPS_PER_MIN * max(1.0, minutes)
                   and s["on_map_m_median_90_max"][1] <= LOC_OFF_FLOOR_M and (not ft or fa / ft >= LOC_ARRIVED))
             walks.append({"walk": self.cfg["walks"][i], "ok": bool(ok), **s})
-        extra = {"localization": {"ok": all(x["ok"] for x in walks), "walks": walks}} if walks else None
+        extra = {"localization": {"ok": all(x["ok"] for x in walks), "walks": walks}} if walks else {}
+        if self.cfg.get("base"):  # the same questions answered on both versions (maps/querybench.py)
+            from vlmbaseline.maps.querybench import run as qbench
+            q = qbench(pkg, self.maps / self.cfg["base"])
+            (self.work / "query_bench.json").write_text(json.dumps(q, ensure_ascii=False, indent=1))
+            extra["query_bench"] = {"ok": q["ok"], "summary": q["summary"], "failed": q["failed"]}
         al = [json.loads((self.work / f"sessions/{n}/aligned_to_{self.ref.name}/alignment_report.json").read_text())
               for n in self.accepted()]
-        al = [dict(r, session=n) for r, n in zip(al, self.accepted())]
+        al = [dict(r, session=n, evidence=self._read(f"sessions/{n}/evidence.json")) for r, n in zip(al, self.accepted())]
         r = G.check(pkg, self.maps / self.cfg["base"] if self.cfg.get("base") else None, al, extra)
         (pkg / "gate.json").write_text(json.dumps(r, ensure_ascii=False, indent=1))
 

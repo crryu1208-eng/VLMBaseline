@@ -22,8 +22,8 @@ POSES = Path("outputs/live/self_lab03_poses.jsonl")  # lab_03 replayed and local
 class Fake:
     """Writes the outputs of the container steps; counts the calls; fails a step once if asked."""
 
-    def __init__(self, root, fail=()):
-        self.root, self.calls, self.fail = root, [], set(fail)
+    def __init__(self, root, fail=(), work=None):
+        self.root, self.calls, self.fail, self.work = root, [], set(fail), work
 
     def __call__(self, step, cmd):
         self.calls.append(step.name)
@@ -31,11 +31,33 @@ class Fake:
             self.fail.discard(step.name)
             return 1
         out = Path(step.outputs[0])
-        if step.name.startswith("align:"):
+        if step.name.startswith(("align:", "realign:")):
+            rep = out if step.name.startswith("align:") else out.parents[1] / "alignment_report.json"
+            rep.parent.mkdir(parents=True, exist_ok=True)
+            ok = "held" not in step.name and "picked" not in step.name
+            forced = "--candidate" in cmd
+            T = [[[1, 0, 0, 0], [0, 1, 0, dy], [0, 0, 1, 0], [0, 0, 0, 1]] for dy in (0.0, 3.0)]
+            rep.write_text(json.dumps({"decision": "accept" if ok else "hold",
+                                       "chosen": 0 if ok else (int(cmd.split("--candidate ")[1].split()[0]) if forced else None),
+                                       "forced": forced, "reason": None if ok else "poor fit: best candidate r2s_inlier 0.6 < 0.7",
+                                       "candidates": [{"ref_T_session": t, "same_as": None} for t in T]}))
+            if forced:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text("")
+        elif step.name.startswith("evidence:"):
+            # the session's own trajectory, and its bag localized where candidate #1 puts it ('picked') or nowhere
+            n = step.name.split(":")[1]
+            fr = Path(self.work) / "sessions" / n / "rebuilt/levelled/observations"
+            fr.mkdir(parents=True, exist_ok=True)
             out.parent.mkdir(parents=True, exist_ok=True)
-            ok = "held" not in step.name
-            out.write_text(json.dumps({"decision": "accept" if ok else "hold", "chosen": 0 if ok else None,
-                                       "reason": None if ok else "ambiguous: two placements fit about equally"}))
+            frames, poses = [], []
+            for k in range(40):
+                t = 10**18 + k * 500_000_000
+                frames.append({"status": "written", "timestamp_ns": t,
+                               "world_T_sensor": {"t": [k * 0.3, 0.0, 1.2], "q_wxyz": [1, 0, 0, 0]}})
+                poses.append({"stamp_ns": t, "pose": [k * 0.3, 3.0, 0.0] if n == "picked" else None, "since_loc_s": 0.0})
+            (fr / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in frames))
+            out.write_text("".join(json.dumps(r) + "\n" for r in poses))
         elif step.name == "merge":
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text("{}")
@@ -72,16 +94,17 @@ def setup(tmp_path):
 
 def test_from_uploads_to_a_gated_candidate(setup):
     cfg, tmp = setup
-    fake = Fake(tmp)
+    fake = Fake(tmp, work=cfg["work"])
     st = Pipeline(cfg, fake).run(log=lambda s: None)
     assert all(r["state"] == "done" for r in st["steps"].values()), st["steps"]
     work = Path(cfg["work"])
     j = json.loads((work / "judge.json").read_text())
     assert [Path(s).name for s in j["usable"]] == ["acc", "held"] and not j["sessions"]["bad"]["usable"]
     assert "영상 내용이 비어 있음" in " ".join(j["sessions"]["bad"]["why"])
-    assert fake.calls == ["align:acc", "align:held", "merge", "export", "regress:0"]
+    assert fake.calls == ["align:acc", "align:held", "evidence:held", "merge", "export", "regress:0"]
     acc = json.loads((work / "accepted.json").read_text())
-    assert acc["accepted"] == ["acc"] and "ambiguous" in acc["held"]["held"]
+    # held, and its bag found nowhere in the base version's map: no evidence for a candidate, stays held
+    assert acc["accepted"] == ["acc"] and "poor fit" in acc["held"]["held"] and "위치 찾기 근거" in acc["held"]["held"]
     merge = st["steps"]["merge"]["command"]
     assert "/root/data/work/sessions/acc:" in merge and "held" not in merge  # a held session is not merged
     pkg = Path(cfg["maps"]) / "lab_03-v2"
@@ -95,14 +118,16 @@ def test_from_uploads_to_a_gated_candidate(setup):
     loc = next(c for c in g["checks"] if c["check"] == "localization")
     assert g["ok"] and loc["ok"] and loc["result"]["walks"][0]["localized"].endswith(f"/{loc['result']['walks'][0]['updates']}")
     assert next(c for c in g["checks"] if c["check"] == "alignment")["ok"]
+    qb = next(c for c in g["checks"] if c["check"] == "query_bench")  # same objects, same floor: same answers
+    assert qb["ok"] and qb["result"]["summary"]["guide"]["agree"] == "122/122"
 
 
 def test_a_failed_step_is_taken_up_where_it_stopped(setup):
     cfg, tmp = setup
-    fake = Fake(tmp, fail={"export"})
+    fake = Fake(tmp, fail={"export"}, work=cfg["work"])
     st = Pipeline(cfg, fake).run(log=lambda s: None)
     assert st["steps"]["export"]["state"] == "failed" and "package" not in st["steps"]
-    assert fake.calls == ["align:acc", "align:held", "merge", "export"]
+    assert fake.calls == ["align:acc", "align:held", "evidence:held", "merge", "export"]
     fake.calls.clear()
     st = Pipeline(cfg, fake).run(log=lambda s: None)
     assert fake.calls == ["export", "regress:0"]  # alignment and merge not done again
@@ -114,14 +139,55 @@ def test_a_failed_step_is_taken_up_where_it_stopped(setup):
     cfg2 = dict(cfg, sessions=cfg["sessions"] + [str(write_session(tmp / "rec", "acc2"))])
     st = Pipeline(cfg2, fake).run(log=lambda s: None)
     # (every step after one that runs runs again: the merge needs all of them)
-    assert fake.calls == ["align:acc", "align:held", "align:acc2", "merge", "export", "regress:0"]
+    assert fake.calls == ["align:acc", "align:held", "evidence:held", "align:acc2", "merge", "export", "regress:0"]
     assert json.loads((Path(cfg["work"]) / "accepted.json").read_text())["accepted"] == ["acc", "acc2"]
 
 
 def test_nothing_aligned_makes_no_candidate(setup):
     cfg, tmp = setup
     cfg = dict(cfg, sessions=[s for s in cfg["sessions"] if "held" in s or "bad" in s])
-    fake = Fake(tmp)
+    fake = Fake(tmp, work=cfg["work"])
     st = Pipeline(cfg, fake).run(log=lambda s: None)
     assert st["steps"]["choose"]["state"] == "failed" and "정합된 세션이 없습니다" in st["steps"]["choose"]["error"]
-    assert fake.calls == ["align:held"] and not (Path(cfg["maps"]) / "lab_03-v2").exists()
+    assert fake.calls == ["align:held", "evidence:held"] and not (Path(cfg["maps"]) / "lab_03-v2").exists()
+
+
+def test_a_held_session_the_localization_agrees_with_is_aligned(setup):
+    """Design 5 (1): 'picked' is held (poor fit) with two candidates 3 m apart; its own bag, localized in the base
+    version's map, lies where candidate #1 puts its trajectory: realigned with #1 and merged, the gate says by what."""
+    cfg, tmp = setup
+    cfg = dict(cfg, sessions=[str(write_session(tmp / "rec", "picked"))])
+    fake = Fake(tmp, work=cfg["work"])
+    st = Pipeline(cfg, fake).run(log=lambda s: None)
+    assert all(r["state"] == "done" for r in st["steps"].values()), st["steps"]
+    assert fake.calls[:3] == ["align:picked", "evidence:picked", "realign:picked"]
+    assert "--candidate 1" in st["steps"]["realign:picked"]["command"]
+    ev = json.loads((Path(cfg["work"]) / "sessions/picked/evidence.json").read_text())
+    assert ev["picked"] == 1 and ev["candidates"][0]["median_m"] == 3.0 and ev["candidates"][1]["median_m"] == 0.0
+    assert json.loads((Path(cfg["work"]) / "accepted.json").read_text())["accepted"] == ["picked"]
+    g = json.loads((Path(cfg["maps"]) / "lab_03-v2/gate.json").read_text())
+    al = next(c for c in g["checks"] if c["check"] == "alignment")
+    assert al["ok"] and al["chosen_by"] == "localization" and al["chosen"] == 1
+    fake.calls.clear()
+    Pipeline(cfg, fake).run(log=lambda s: None)
+    assert fake.calls == []  # the realignment changes nothing upstream: a second run does nothing
+
+
+def test_small_pieces_are_islands_not_places_without_exit():
+    """6.13 on the real candidate shape: a piece of 3 places apart from the main graph is an island: nobody is put
+    on it, it is no goal, and the gate does not count it as places without an exit (it lists it)."""
+    from vlmbaseline.scene import load_export
+    from vlmbaseline.spatial.tools import SpatialIndex
+    s = load_export("data/lab_03")
+    idx0 = SpatialIndex(s)
+    east = sorted(idx0.adj, key=lambda p: -idx0.place[p].center[0])[:3]  # cut off the rest: an island
+    s.edges = [e for e in s.edges if (e[0] in east) == (e[1] in east)]
+    o = s.objects[0]
+    o.place = east[0]  # an object standing there
+    idx = SpatialIndex(s)
+    assert idx.islands == set(east)
+    x, y = idx.place[east[0]].center[:2]
+    assert idx._pose_place((x, y, 0.0)) not in idx.islands  # the user is put on the main graph
+    idx.set_pose(*idx.place[next(p for p in idx.adj if p not in idx.islands)].center[:2], 0.0)
+    r = idx.guide_me(goal=o.symbol)
+    assert r.get("island") and not r["reachable"] and "이어지지 않은" in r["error"]
