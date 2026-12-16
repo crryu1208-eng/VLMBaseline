@@ -1,7 +1,8 @@
 """The checks a candidate map version passes before the leader may publish it (design 6.14).
 
   package        every file whole, the database and its alignment a pair (package.verify)
-  alignment      each session aligned into it was accepted, not held (alignment_report.json of align_sessions.py)
+  alignment      each session aligned into it was accepted, or a person picked its candidate (--candidate N;
+                 kept as chosen_by_person), not held (alignment_report.json of align_sessions.py)
   wall_edges     new place-graph edges (not in the base version) that leave the floor for more than WALL_M: the
                  floor is the places' boundary polygons widened by FLOOR_PAD (existing edges of lab_03 and library
                  leave it by 0.46 m at most); such an edge is a walk through a wall
@@ -170,8 +171,9 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
     idx = open_index(pkg)
     base = open_index(base_pkg) if base_pkg else None
     for r in alignment or []:
-        add("alignment", r.get("decision") == "accept", "block", session=r.get("session"),
-            decision=r.get("decision"), reason=r.get("reason"))
+        add("alignment", r.get("decision") == "accept" or (r.get("forced") and r.get("chosen") is not None), "block",
+            session=r.get("session"), decision=r.get("decision"), reason=r.get("reason"),
+            chosen_by_person=bool(r.get("forced")), chosen=r.get("chosen"))
     grid = floor_grid(idx.s)
     ne = new_edges(idx, base)
     walls = []

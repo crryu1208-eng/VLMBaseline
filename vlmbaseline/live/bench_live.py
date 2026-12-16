@@ -38,10 +38,16 @@ def main():
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("-o", "--out", default="")
+    ap.add_argument("--package", help="a map package (maps/package.py) instead of data/<scene> and --aug")
     a = ap.parse_args()
-    s = load_export(Path("data") / a.scene)
-    attach_vlm(s, Path(a.aug) / a.scene / "objects_vlm.json")
-    attach_areas(s, Path(a.aug) / a.scene / "areas_vlm.json")
+    if a.package:
+        s = load_export(Path(a.package) / "export")
+        attach_vlm(s, Path(a.package) / "augmented" / "objects_vlm.json")
+        attach_areas(s, Path(a.package) / "augmented" / "areas_vlm.json")
+    else:
+        s = load_export(Path("data") / a.scene)
+        attach_vlm(s, Path(a.aug) / a.scene / "objects_vlm.json")
+        attach_areas(s, Path(a.aug) / a.scene / "areas_vlm.json")
     idx = SpatialIndex(s)
     R = [json.loads(l) for l in open(a.poses)]
     t0 = R[0]["stamp_ns"]

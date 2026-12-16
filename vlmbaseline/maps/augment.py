@@ -78,6 +78,45 @@ def plan(base_scene, base_ident, base_aug, scene, ident, base_map, model_revisio
     return {"kept": kept, "jobs": jobs}
 
 
+AREA_KEYS = ("이름", "종류", "설명", "용도", "특징")
+AREA_SHARE = 0.5  # of a new area's places on the floor of one old area: the same area (6.6: kept, with its name)
+
+
+def plan_areas(base_idx, base_areas, idx, radius=7.0):
+    """Areas of a new version: the floor split as describe_areas does (no model), each new area matched to the old
+    area holding most of its places (within 0.5 m); a match keeps the old area's name and description (6.6), the
+    rest are jobs. ({area id: entry}, [area ids to describe])."""
+    from vlmbaseline.augment.describe_areas import area_table
+    from vlmbaseline.spatial.areas import split_areas
+    areas = split_areas(idx, radius=radius)
+    tab = area_table(idx, areas)
+    oc, owner = [], []
+    for a, r in base_areas.items():
+        for p in r.get("places", []):
+            if p in base_idx.place:
+                oc.append(base_idx.place[p].center[:2])
+                owner.append(a)
+    oc = np.asarray(oc) if oc else np.zeros((0, 2))
+    out, jobs = {}, []
+    for aid, t in tab.items():
+        t.pop("kfs", None)
+        votes = {}
+        for p in t["places"]:
+            if len(oc):
+                d = np.linalg.norm(oc - idx.place[p].center[:2], axis=1)
+                k = int(d.argmin())
+                if d[k] <= 0.5:
+                    votes[owner[k]] = votes.get(owner[k], 0) + 1
+        best = max(votes.items(), key=lambda kv: kv[1]) if votes else None
+        old = base_areas.get(best[0]) if best else None
+        if best and best[1] >= AREA_SHARE * len(t["places"]) and old and old.get("ok"):
+            out[aid] = dict(t, **{k: old[k] for k in AREA_KEYS if k in old}, ok=True, carried_from=best[0])
+        else:
+            out[aid] = dict(t, ok=False)
+            jobs.append(aid)
+    return out, jobs
+
+
 def merge(kept, results, jobs, base_aug):
     """objects_vlm.json of the new version: the kept descriptions, and the job results that belong to these jobs
     (same job_id); a re-described object that had a name keeps it, the new one is put aside for a person."""
