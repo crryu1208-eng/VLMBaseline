@@ -7,6 +7,9 @@ the scene graph export and its augmentation, with a manifest of every file's siz
       align.json      per-node corrections (live/align.py), with the db_sha256 and export_sha256 it was made from
       export/         hydra/backend/dsg.json, keyframes/keyframes.jsonl, camera_calib.json (what load_export reads)
       augmented/      objects_vlm.json, areas_vlm.json
+      identity.json   persistent object ids of this version against its base (identity.py)
+      reviews.json    people's decisions carried to this version's objects (reviews.py)
+    and, after the package, gate.json: the checks before publishing (gate.py; names the manifest it judged)
 
 A package opens only when every file matches the manifest AND the alignment names the same database and export as the
 manifest AND every aligned node is in the database: a database from one version with the alignment of another (each
@@ -56,7 +59,7 @@ def _put(src, dst, link):
     shutil.copyfile(src, dst)
 
 
-def build(root, version, db, align, export, aug, base=None, link=False):
+def build(root, version, db, align, export, aug, base=None, link=False, identity=None, reviews=None):
     """Make maps/<version> from the files of a version; the manifest last (a package without one is not finished).
     link: the database hard-linked, not copied (saves the disk; but a database written in place later, as RTAB-Map may
     do on close, then no longer matches the manifest and the package stops opening)."""
@@ -73,6 +76,9 @@ def build(root, version, db, align, export, aug, base=None, link=False):
     for f in AUG_FILES:
         if (Path(aug) / f).exists():
             _put(Path(aug) / f, tmp / "augmented" / f, False)
+    for name, src in (("identity.json", identity), ("reviews.json", reviews)):
+        if src is not None:
+            _put(Path(src), tmp / name, False)
     db_sha = sha256(tmp / "rtabmap.db")
     al = json.loads(Path(align).read_text())
     nodes = db_nodes(tmp / "rtabmap.db")
@@ -157,12 +163,15 @@ def open_index(path, encoder=None):
     attach_areas(s, p / "augmented" / "areas_vlm.json")
     idx = SpatialIndex(s, encoder)
     idx.map_version = manifest(p)["map_version"]
+    from vlmbaseline.maps.reviews import apply_file
+    apply_file(idx, p / "reviews.json")
     return idx
 
 
 def refind(rec, idx, near_m=1.5):
-    """The places of idx within near_m of a block's blocked stretch (its segment, else its point): the block on
-    another map version (6.5). [] when nothing is that near (then the block is not placed: someone must look)."""
+    """The places of idx within near_m (straight line) of a block's blocked stretch (its segment, else its point).
+    Stage 4's way of finding a block on another version; it also takes places behind a wall, so blocks are now found
+    along the walkable graph (carry.refind_walk); kept for comparison."""
     import numpy as np
     pts = [v for v in (rec.get("segment") or []) if v is not None] or ([rec["xy"]] if rec.get("xy") else [])
     if not pts:
@@ -179,13 +188,14 @@ def refind(rec, idx, near_m=1.5):
 
 
 def take_block(idx, rec, version):
+    from vlmbaseline.maps.carry import refind_walk
     """One block record of any version into idx (kept by id: a record already there is left as it is, but for its
     status). Found again by segment when it is of another version; not found = 'recheck' with no places. True if
     placed."""
     have = idx.blocks.records.get(rec["block_id"])
     if have is None:
         same = rec.get("map_version") == version
-        places = list(rec["places"]) if same else refind(rec, idx)
+        places = list(rec["places"]) if same else refind_walk(rec, idx)  # along the walkable graph (carry.py)
         idx.blocks.add(places, rec.get("segment"), rec.get("xy"), rec.get("reporter"), rec.get("t_obs"),
                        version if not same else rec.get("map_version", ""), block_id=rec["block_id"])
         have = idx.blocks.records[rec["block_id"]]
@@ -214,11 +224,13 @@ def main():
     b.add_argument("--aug", required=True)
     b.add_argument("--base")
     b.add_argument("--link", action="store_true", help="hard-link the database instead of copying it")
+    b.add_argument("--identity", help="identity.json (maps/identity.py)")
+    b.add_argument("--reviews", help="reviews.json (maps/reviews.py carry)")
     v = sub.add_parser("verify")
     v.add_argument("path")
     a = ap.parse_args()
     if a.cmd == "build":
-        man = build(a.root, a.version, a.db, a.align, a.export, a.aug, a.base, a.link)
+        man = build(a.root, a.version, a.db, a.align, a.export, a.aug, a.base, a.link, a.identity, a.reviews)
         print(f"{a.version}: {len(man['files'])} files, db {man['db_sha256'][:12]}")
     else:
         bad = verify(a.path)

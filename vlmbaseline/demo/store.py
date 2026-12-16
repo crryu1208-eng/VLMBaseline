@@ -46,6 +46,10 @@ CREATE TABLE IF NOT EXISTS rally (scene TEXT PRIMARY KEY, area_id INTEGER, name 
     revision INTEGER, by TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS uploads (upload_id TEXT PRIMARY KEY, user TEXT, session_id TEXT, manifest_revision INTEGER,
     manifest TEXT, state TEXT, validation TEXT, t REAL, UNIQUE (user, session_id));
+CREATE TABLE IF NOT EXISTS review_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, subject_id TEXT,
+    symbol TEXT, map_version TEXT, scope TEXT, value TEXT, evidence_ids TEXT, evidence_xy TEXT, reviewer TEXT, t REAL);
+CREATE TABLE IF NOT EXISTS identity_changes (scene TEXT, candidate_version TEXT, op TEXT, inputs TEXT, outputs TEXT,
+    evidence TEXT);
 CREATE TABLE IF NOT EXISTS upload_files (upload_id TEXT, path TEXT, size INTEGER, sha256 TEXT, committed INTEGER,
     done INTEGER, PRIMARY KEY (upload_id, path));
 """
@@ -69,6 +73,10 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")  # a commit is on disk before the reply goes out
         self.db.executescript(SCHEMA)
+        try:  # stage 6: the target as the report named it, when it was translated to the current version
+            self.db.execute("ALTER TABLE observations ADD COLUMN ref TEXT")
+        except sqlite3.OperationalError:
+            pass
         self.lock = threading.RLock()
         self.depth = 0  # a tx() inside another (same thread, under the lock) is part of the outer one
 

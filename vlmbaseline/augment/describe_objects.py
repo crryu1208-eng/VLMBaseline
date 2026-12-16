@@ -82,14 +82,19 @@ def main():
     ap.add_argument("--quant", default="4bit")
     ap.add_argument("--out", default="outputs/augmented")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--jobs", help="jobs.json of maps/augment.py plan: describe only these objects, into "
+                                   "<out>/objects_vlm.jobs.json with their job_id (one export)")
     a = ap.parse_args()
+    jobs = {j["symbol"]: j for j in json.loads(Path(a.jobs).read_text())} if a.jobs else None
     proc, model = load(a.model, a.quant)
     for e in a.exports:
         scene, name = load_export(e), Path(e).name
-        out = Path(a.out) / name
+        out = Path(a.out) if jobs is not None else Path(a.out) / name
         (out / "views").mkdir(parents=True, exist_ok=True)
         res, cache, t0 = {}, {}, time.perf_counter()
         objs = scene.objects[:a.limit] if a.limit else scene.objects
+        if jobs is not None:
+            objs = [o for o in objs if o.symbol in jobs]
         for o in objs:
             v, fulls, crops = views_for(scene, o, cache)
             if not v:
@@ -106,10 +111,12 @@ def main():
             text, dt, _, _ = generate(proc, model, fulls + crops, PROMPT.format(label=o.label, states=", ".join(states_for(o.label))), 260)
             j = parse(text)
             res[o.symbol] = dict(j or {}, label=o.label, views=[kf.node for _, kf, _ in v], raw=text,
-                                 ok=j is not None, sec=round(dt, 2))
+                                 ok=j is not None, sec=round(dt, 2),
+                                 **({"job_id": jobs[o.symbol]["job_id"]} if jobs is not None else {}))
             print(f"{name} {o.symbol} {o.label}: {json.dumps(j, ensure_ascii=False)[:150] if j else text[:80]!r} "
                   f"({dt:.1f}s)", flush=True)
-        (out / "objects_vlm.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
+        (out / ("objects_vlm.jobs.json" if jobs is not None else "objects_vlm.json")).write_text(
+            json.dumps(res, ensure_ascii=False, indent=1))
         n_ok = sum(r.get("ok", False) for r in res.values())
         print(f"== {name}: {n_ok}/{len(res)} described, {time.perf_counter() - t0:.0f} s", flush=True)
 

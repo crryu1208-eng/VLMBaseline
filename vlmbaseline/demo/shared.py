@@ -77,7 +77,8 @@ class Shared:
         if kind == "checked":
             self.checked[data["symbol"]] = {"result": data["result"], "by": by, "t": t}
         elif kind == "area":
-            self.areas_done[data["area"]] = {"result": data["result"], "by": by, "t": t}
+            self.areas_done[data["area"]] = {"result": data["result"], "by": by, "t": t,
+                                             **({"scope": data["scope"]} if data.get("scope") else {})}
         elif kind == "note":
             self.notes.setdefault(data["area"], []).append({"text": data["text"], "by": by, "t": t})
         elif kind not in ("mission",):

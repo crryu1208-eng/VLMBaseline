@@ -21,7 +21,8 @@ Producing and merging scene graphs stays in hydra-observation-ws.
     scripts/              saved map, bag replay and live camera runs (inside the hydra-dev ROS 2 container)
     vlmbaseline/demo/     local web page to try the agent (stdlib http.server, one HTML file)
     vlmbaseline/device/   a user's device: the executor, offline, synced with the demo server (multi-user stage 3)
-    vlmbaseline/maps/     map version packages: build, verify, open, blocks carried between versions (stage 4)
+    vlmbaseline/maps/     map version packages: build, verify, open, blocks carried between versions (stage 4);
+                          persistent object ids, decisions, scope carried, incremental augmentation, gate (stage 6)
     vlmbaseline/sessions/ session bundles: per-task judgement of what was recorded, resumable upload (stage 5)
     vlmbaseline/bench/    VLM benchmark (object naming, descriptions, scene QA)
     docs/                 export format, design notes
@@ -123,7 +124,7 @@ unknown: [docs/bench_2026-12-01_unknown.md](docs/bench_2026-12-01_unknown.md) (w
 small models and rules: [docs/bench_2026-12-02_small_models.md](docs/bench_2026-12-02_small_models.md);
 several users: [docs/bench_2026-12-14_multiuser_stage2.md](docs/bench_2026-12-14_multiuser_stage2.md),
 [docs/bench_2026-12-15_multiuser_stage3.md](docs/bench_2026-12-15_multiuser_stage3.md) (on the device),
-[docs/bench_2026-12-15_multiuser_stage4.md](docs/bench_2026-12-15_multiuser_stage4.md) (map versions), [docs/bench_2026-12-15_multiuser_stage5.md](docs/bench_2026-12-15_multiuser_stage5.md) (session bundles, uploads, concurrent recordings, alignment candidates).
+[docs/bench_2026-12-15_multiuser_stage4.md](docs/bench_2026-12-15_multiuser_stage4.md) (map versions), [docs/bench_2026-12-15_multiuser_stage5.md](docs/bench_2026-12-15_multiuser_stage5.md) (session bundles, uploads, concurrent recordings, alignment candidates), [docs/bench_2026-12-16_multiuser_stage6.md](docs/bench_2026-12-16_multiuser_stage6.md) (persistent ids, carrying, gate).
 
 ## Licenses
 

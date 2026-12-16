@@ -313,8 +313,11 @@ class Executor:
                                      assignment_id=a.get("assignment_id"), assignment_revision=a.get("revision"),
                                      mission_id=c["id"], text="; ".join(r["notes"]))
                 if visit == "ok":  # reconnoitred: the others leave it out (notes alone do not make it done, 6.4)
-                    sh.areas_done[r["area"]] = {"result": r["result"], "by": user, "t": round(time.time(), 2)}
-                    sh.add("area", user, area=r["area"], name=r["name"], result=r["result"])
+                    from vlmbaseline.maps.carry import scope  # the places it covers now (6.4: fixed when done)
+                    sc = scope(idx, r["area"])
+                    sh.areas_done[r["area"]] = {"result": r["result"], "by": user, "t": round(time.time(), 2),
+                                                "scope": sc}
+                    sh.add("area", user, area=r["area"], name=r["name"], result=r["result"], scope=sc)
         c["results"] = len(res)
         if kind == "recon" and not m.arrived and m.state == "confirm":
             self._notes(m.order[m.i], m.cur_notes, c)

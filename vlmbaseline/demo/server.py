@@ -47,7 +47,7 @@ HOLD_ASK = "지금 위치가 정확하지 않아 위치를 기준으로 한 답�
 ME = "나"  # the user when a page or pipeline does not say
 API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
-             "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/maps/publish",
+             "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/reviews", "/api/maps/publish",
              "/api/maps/rollback", "/api/devices/active_map")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
@@ -166,6 +166,7 @@ class Demo:
         self.team = Team(Store(state), team_code, map_versions={n: export_version(n) for n in self.idx})
         self.shared = {n: Shared(n, export_version(n), self.team.store) for n in self.idx}  # what the users share
         self.tokens = {}  # user -> token (the executor here reports for the user; stage 3 moves it to the device)
+        self.team.translate = self._translate
         for name in list(self.idx):  # the version published last (a restart opens it again)
             cur = self.team.current_map(name) if maps else None
             if cur is not None and cur["map_version"] != self.shared[name].version:
@@ -518,6 +519,69 @@ class Demo:
             return {"status": "ok", "block_id": rec["block_id"], "new": new}
 
     # ------------------------------------------------------------ map versions (stage 4: 4.2, 6.8, 6.14)
+    # ------------------------------------------------------------ persistent object ids and people's decisions (6.2)
+    def ids(self):
+        """The identities of the packages this server has seen (identity.json), loaded when first asked for."""
+        from vlmbaseline.maps.identity import Identities
+        if getattr(self, "_ids", None) is None:
+            self._ids = Identities()
+        return self._ids
+
+    def _ident(self, ver):
+        i = self.ids()
+        if ver not in i.v and getattr(self, "maps", None):
+            f = Path(self.maps) / str(ver) / "identity.json"
+            if re.fullmatch(r"[\w.\-]+", str(ver)) and f.exists():
+                i.add(json.loads(f.read_text()))
+        return ver in i.v
+
+    def _translate(self, scene, map_version, target_id):
+        """The objects of the scene's current version a target named on map_version means ([] gone, several split)."""
+        cur = self.shared[scene].version if scene in getattr(self, "shared", {}) else None
+        if cur is None or not (self._ident(map_version) and self._ident(cur)):
+            return [target_id]  # no identities: taken as named
+        return self.ids().resolve(map_version, target_id, cur)
+
+    def resolve_ref(self, scene, ref, map_version):
+        """GET /api/objects/resolve: what an object named on map_version is now: {'objects': [...], 'state'}."""
+        cand = self._translate(scene, map_version, ref)
+        idx = self.idx[scene]
+        objs = [idx._brief(idx.obj[c]) for c in cand if c in idx.obj]
+        return {"ref": ref, "map_version": map_version, "now": self.shared[scene].version, "objects": objs,
+                "deleted": [c for c in cand if c not in idx.obj],  # parts a person decided are not things
+                "state": "gone" if not objs else "one" if len(objs) == 1 else "candidates"}
+
+    def review(self, scene, user, req):
+        """POST /api/reviews {symbol, scope, value, evidence_xy, evidence_ids}: a leader's decision on an object of
+        the current version, kept with its persistent id and applied now (reviews.py)."""
+        from vlmbaseline.maps.reviews import SCOPES, apply
+        team = self._teamsvc()
+        u = team.store.one("SELECT role FROM users WHERE name=?", (user,))
+        if team.team_code is not None and (u is None or u["role"] != "leader"):
+            return {"status": "rejected", "reason": "물체 결정은 지휘자만 할 수 있습니다"}
+        sym, scope = str(req.get("symbol", "")).upper(), req.get("scope")
+        idx, ver = self.idx[scene], self.shared[scene].version
+        if scope not in SCOPES or sym not in idx.obj:
+            return {"status": "rejected", "reason": f"scope {SCOPES}, 이 판의 물체 기호가 필요합니다"}
+        pid = self.ids().pid(ver, sym) if self._ident(ver) else None
+        ev = req.get("evidence_xy")
+        with team.store.tx() as db:
+            cur = db.execute("INSERT INTO review_decisions (scene, subject_id, symbol, map_version, scope, value, "
+                             "evidence_ids, evidence_xy, reviewer, t) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                             (scene, pid, sym, ver, scope, json.dumps(req.get("value")),
+                              json.dumps(req.get("evidence_ids") or []), json.dumps(ev), user, time.time()))
+            did = cur.lastrowid
+            team.store.add_event(db, "review", user, scene, ver, decision_id=did, symbol=sym, subject_id=pid,
+                                 scope=scope, value=req.get("value"))
+        with self.lock, self.flock:
+            apply(idx, sym, scope, req.get("value"))
+        return {"status": "ok", "decision_id": did, "subject_id": pid}
+
+    def reviews(self, scene):
+        rows = self._teamsvc().store.all("SELECT * FROM review_decisions WHERE scene=? ORDER BY decision_id", (scene,))
+        return [dict(r, value=json.loads(r["value"]), evidence_ids=json.loads(r["evidence_ids"]),
+                     evidence_xy=json.loads(r["evidence_xy"])) for r in rows]
+
     def publish(self, name, user, req):
         """POST /api/maps/publish {map_version} or /api/maps/rollback {to}: the leader makes a verified package the
         scene's current version (a roll back is a new activation of an earlier one). Blocks are carried over by their
@@ -537,19 +601,56 @@ class Demo:
         if bad:
             self.ev("map_refused", scene=name, user=user, map_version=ver, problems=bad[:5])
             return {"status": "rejected", "reason": "판 꾸러미가 맞지 않습니다", "problems": bad[:5]}
+        forced = None
+        if kind == "publish":  # the checks before publishing (6.14); a roll back goes to a version published before
+            from vlmbaseline.maps.gate import valid
+            g = valid(d)
+            failed = (g or {}).get("failed") if g is not None else ["gate.json 없음 또는 다른 꾸러미의 것"]
+            blocking = failed if g is None else [c["check"] for c in g["checks"] if c["level"] == "block" and not c["ok"]]
+            if blocking:
+                reason = str(req.get("force_reason") or "").strip()
+                if not reason:
+                    self.ev("map_refused", scene=name, user=user, map_version=ver, gate=blocking)
+                    return {"status": "rejected", "reason": "검증 관문을 통과하지 못한 판입니다", "gate": blocking}
+                forced = {"gate": blocking, "reason": reason[:300]}
         res = team.activate(self._tok(user), req.get("req_id"), name, ver, kind, req.get("expected_activation"),
                             bool(req.get("force")))
+        if res["status"] == "ok" and forced:
+            self.ev("map_forced", scene=name, user=user, map_version=ver, activation_id=res["activation_id"], **forced)
+            res = dict(res, forced=forced)
         if res["status"] == "ok" and self.shared[name].version != ver:
-            res = dict(res, blocks=self._switch(name, ver, user))
+            res = dict(res, **self._switch(name, ver, user))
         return res
 
     def _switch(self, name, ver, user):
         """The scene's map becomes the package ver: a new index with the blocks and the rally point carried over, the
         model's tools on it, every executor stopped and moved to it."""
+        from vlmbaseline.maps.carry import carry_areas, carry_checked
+        from vlmbaseline.maps.reviews import apply as apply_review
+        from vlmbaseline.maps.reviews import carry as carry_reviews
         new = open_index(Path(self.maps) / ver, getattr(self, "enc", None))
+        sh = self.shared[name]
+        old_ver = sh.version
+        have_ids = self._ident(old_ver) and self._ident(ver)
+        # people's decisions made since the package was built (the package's reviews.json has those before it)
+        done = {d.get("decision_id") for ds in json.loads((Path(self.maps) / ver / "reviews.json").read_text())
+                .get("applied", {}).values() for d in ds} if (Path(self.maps) / ver / "reviews.json").exists() else set()
+        later = [d for d in self.reviews(name) if d["decision_id"] not in done] if have_ids else []
+        rv = carry_reviews(self.ids(), later, ver, new.s) if later else {"applied": {}, "pending": []}
         with self.lock, self.flock:
             old = self.idx[name]
             carried = carry_blocks(old.blocks, new, ver)
+            for sym, ds in rv["applied"].items():
+                for d in ds:
+                    apply_review(new, sym, d["scope"], d["value"])
+            new.pending_reviews = list(getattr(new, "pending_reviews", [])) + rv["pending"]
+            # search results through the identities, reconnaissance by the floor it covered (carry.py)
+            if have_ids:
+                checked, held = carry_checked(sh.checked, self.ids(), old_ver, ver)
+            else:
+                checked, held = {}, {s: [] for s in sh.checked}
+            areas, partial = carry_areas(sh.areas_done, new)
+            sh.checked, sh.areas_done = checked, areas
             g = getattr(old, "rally_at", None)
             if g and ((g["kind"] == "area" and g["ref"] in new.s.areas) or g.get("ref") in new.obj):
                 new.rally_at = g
@@ -570,8 +671,11 @@ class Demo:
                     e.idx = new
                     e.say([f"지도가 새 판({ver})으로 바뀌었습니다. 안내가 필요하면 다시 말해 주세요."], "map")
             self._teamsvc().map_versions[name] = ver
-        self.ev("map_switch", scene=name, user=user, map_version=ver, blocks=carried)
-        return carried
+        out = {"blocks": carried, "checked": {"carried": len(checked), "held": held},
+               "areas": {"done": sorted(areas), "partial": partial},
+               "reviews": {"applied": sum(len(v) for v in rv["applied"].values()), "pending": len(rv["pending"])}}
+        self.ev("map_switch", scene=name, user=user, map_version=ver, **out)
+        return out
 
     def answer(self, name, q, pose, history=None, user=ME):
         """POST /api/ask with device=true: the server's model answers a question a device's rules did not take; the
@@ -756,6 +860,12 @@ def make_handler(demo: Demo):
                                         "map_version": demo.shared[qs["scene"]].version,
                                         "activation_id": cur and cur["activation_id"],
                                         "active_maps": team.active_maps(qs["scene"])})
+            if u.path == "/api/objects/resolve" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, **demo.resolve_ref(
+                    qs["scene"], qs.get("ref", ""), qs.get("map_version", demo.shared[qs["scene"]].version))})
+            if u.path == "/api/reviews" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, "reviews": demo.reviews(qs["scene"]),
+                                        "pending": getattr(demo.idx[qs["scene"]], "pending_reviews", [])})
             if u.path == "/api/sessions":  # the uploads: the leader sees all, a member their own
                 tok = qs.get("token") or (qs.get("user") if team.team_code is None else None)
                 who = team.user_of(tok) if team.team_code is not None else tok
@@ -845,6 +955,10 @@ def make_handler(demo: Demo):
                 if path == "/api/sessions":
                     return ss.begin(user, req.get("manifest") or {})
                 return ss.done(user, path.split("/")[3])
+            if path == "/api/reviews":
+                if req.get("scene") not in demo.idx:
+                    return {"status": "rejected", "reason": "scene"}
+                return demo.review(req["scene"], demo.who(req), req)
             if path == "/api/devices/active_map":
                 team.set_active_map(tok, req.get("scene"), str(req.get("map_version")), req.get("device_gen"))
                 return {"status": "ok"}

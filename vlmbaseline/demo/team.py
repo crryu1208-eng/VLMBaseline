@@ -45,6 +45,9 @@ class Team:
         self.store = store or Store()
         self.team_code, self.now = team_code, now
         self.map_versions = map_versions or {}  # scene -> map version in use (the server's)
+        # (scene, map_version, target_id) -> the objects of the current version it means (maps/identity.py), set by
+        # the server that has the identities; None = targets are taken as named
+        self.translate = None
 
     # ------------------------------------------------------------ helpers
     def _user(self, db, token):
@@ -275,7 +278,17 @@ class Team:
         body = {"event_id": event_id, "target_id": target_id, "scene": scene, "result": result,
                 "assignment": [assignment_id, assignment_revision], "text": text}
 
+        ref, cand = None, None
+        cur_v = self.map_versions.get(scene, "")
+        if self.translate is not None and map_version and map_version != cur_v and not str(target_id).startswith("area:"):
+            # a report made on another version: its object as of then (6.2); one = that object now, several = the
+            # object was split since: kept as an observation of the old id with the candidates, no fact changed
+            cand = self.translate(scene, map_version, target_id)
+            if len(cand) == 1 and cand[0] != target_id:
+                ref, target_id = target_id, cand[0]
+
         def fn(db):
+            nonlocal target_id
             u = self._user(db, token)
             self._sweep(db)
             old = db.execute("SELECT * FROM observations WHERE event_id=?", (event_id,)).fetchone()
@@ -293,14 +306,16 @@ class Team:
                 why = f"assignment_{a['status']}"
             elif a is not None and a["target_id"] != target_id:
                 why = "other_target"
+            if cand is not None and len(cand) != 1:
+                why = "ambiguous_target" if cand else "target_gone"
             applied = a is not None and why is None
             cur = db.execute(
                 "INSERT INTO observations (event_id, observer, device_gen, scene, map_version, target_id, result, text, "
-                "t_obs, t_recv, assignment_id, assignment_revision, mission_id, applied, why) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "t_obs, t_recv, assignment_id, assignment_revision, mission_id, applied, why, ref) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (event_id, u["name"], device_gen, scene, map_version, target_id, result, text,
                  t_obs if t_obs is not None else now, now, assignment_id, assignment_revision, mission_id,
-                 int(applied), why))
+                 int(applied), why, ref))
             obs = cur.lastrowid
             if applied:
                 db.execute("INSERT INTO task_progress (assignment_id, revision, target_id, result, text, by, t, obs_id) "
@@ -308,11 +323,17 @@ class Team:
                                                         u["name"], now, obs))
                 if result in DONE:
                     db.execute("UPDATE assignments SET status='done', t=? WHERE assignment_id=?", (now, assignment_id))
+            if cand is not None and len(cand) != 1:  # which object it was is not known: no fact moves
+                self.store.add_event(db, "observation", u["name"], scene, map_version, event_id=f"obs:{event_id}",
+                                     target_id=target_id, result=result, applied=False, why=why, candidates=cand)
+                return {"status": "observation_only", "obs_id": obs, "applied": False, "why": why,
+                        "candidates": cand}
             fact = self._fact(db, scene, target_id)
             self.store.add_event(db, "observation", u["name"], scene, map_version, event_id=f"obs:{event_id}",
-                                 target_id=target_id, result=result, applied=applied, why=why, fact=fact["state"])
+                                 target_id=target_id, result=result, applied=applied, why=why, fact=fact["state"],
+                                 **({"ref": ref} if ref else {}))
             return {"status": "applied" if applied else "observation_only", "obs_id": obs, "applied": applied,
-                    "why": why, "fact": fact}
+                    "why": why, "fact": fact, **({"ref": ref} if ref else {})}
         return self._write(req_id, body, fn)
 
     def _fact(self, db, scene, target_id):

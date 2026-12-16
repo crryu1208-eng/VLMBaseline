@@ -19,6 +19,7 @@ from vlmbaseline.demo.store import Store
 from vlmbaseline.demo.team import Team
 from vlmbaseline.device.device import MAP_LATER, MAP_NO_SPACE, MAP_SWITCHED, Device
 from vlmbaseline.device.maps import MapCache
+from vlmbaseline.maps.gate import check
 from vlmbaseline.maps.package import build, manifest, sha256, verify
 from vlmbaseline.spatial.tools import SpatialIndex
 
@@ -45,6 +46,8 @@ def maps(tmp_path_factory):
     for v in ("v1", "v2"):
         fake_db(root / f"{v}.db", ids, v)
         build(root / "server", f"lab_03-{v}", root / f"{v}.db", ALIGN, "data/lab_03", AUG)
+        g = check(root / "server" / f"lab_03-{v}")  # stage 6: only a package past the gate is published
+        (root / "server" / f"lab_03-{v}" / "gate.json").write_text(json.dumps(g))
     return root / "server"
 
 
