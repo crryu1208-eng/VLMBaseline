@@ -131,3 +131,56 @@ def test_a_published_version_is_not_built_again(srv, tmp_path):
     with pytest.raises(RuntimeError, match="이미 발행한 판"):
         p.package()
     assert verify(root / "lab_03-c") == []  # left as it was
+
+
+def test_decisions_not_in_the_package_hold_publishing(srv):
+    """Stage 10: a decision saved on /check after the package was built is not in it; publishing then needs a
+    reason (the gate's 'objects_unapplied'), as a failed block check does."""
+    d, base, root = srv
+    lead = join(base, "L", "leader")
+    assert decide(base, lead, "O9003", "keep")["status"] == "ok"
+    assert d.unapplied("lab_03-c") == ["O9003"]
+    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p3", "map_version": "lab_03-c"})[1]
+    assert r["status"] == "rejected" and "objects_unapplied" in r["gate"]
+    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p4", "map_version": "lab_03-c",
+                                         "force_reason": "의자 하나는 다음 판에서"})[1]
+    assert r["status"] == "ok" and r["forced"]["gate"] == ["objects_unapplied"]
+
+
+def test_the_leader_runs_the_flow_from_the_page(srv, tmp_path):
+    """POST /api/maps/flow runs `maps.pipeline run <cfg>` for the candidate (cfg found in --flows by its candidate);
+    GET /api/maps/flow shows its steps and log. Refused for a member, while a run holds the work folder (one from the
+    command line too), and publishing waits for it."""
+    import fcntl
+    import time
+    d, base, root = srv
+    a, lead = join(base, "A", "member"), join(base, "L", "leader")
+    flows = tmp_path / "flows"
+    flows.mkdir()
+    work = tmp_path / "work"
+    (flows / "c.cfg.json").write_text(json.dumps({  # no session: judged, then nothing to align (fails fast)
+        "candidate": "lab_03-c", "scene": LAB, "work": str(work), "maps": str(root),
+        "reference": {"session": str(tmp_path / "ref")}, "sessions": [], "mounts": [[str(tmp_path), "/root/data"]]}))
+    d.flows = str(flows)
+    assert call(base, f"/api/maps/flow?scene={LAB}&candidate=nothing")[1]["exists"] is False
+    assert call(base, "/api/maps/flow", {"scene": LAB, "token": a, "candidate": "lab_03-c"})[1]["status"] == "rejected"
+    work.mkdir()
+    with open(work / "pipeline.lock", "a") as lk:  # a run from the command line holds it
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        r = call(base, "/api/maps/flow", {"scene": LAB, "token": lead, "candidate": "lab_03-c"})[1]
+        assert r["status"] == "rejected" and "이미 돌고" in r["reason"]
+        assert call(base, f"/api/maps/flow?scene={LAB}&candidate=lab_03-c")[1]["running"]
+        r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p5", "map_version": "lab_03-c"})[1]
+        assert r["status"] == "rejected" and "흐름이 돌고" in r["reason"]
+    r = call(base, "/api/maps/flow", {"scene": LAB, "token": lead, "candidate": "lab_03-c"})[1]
+    assert r["status"] == "ok"
+    for _ in range(300):
+        f = call(base, f"/api/maps/flow?scene={LAB}&candidate=lab_03-c")[1]
+        if not f["running"]:
+            break
+        time.sleep(0.1)
+    assert f["exit"] == 1 and f["started_by"] == "L"
+    steps = {s["name"]: s["state"] for s in f["steps"]}
+    assert list(steps)[:2] == ["judge", "choose"] and steps["judge"] == "done" and steps["choose"] == "failed"
+    assert {v for k, v in steps.items() if k not in ("judge", "choose")} == {"todo"}  # the rest of the plan, to do
+    assert any("choose" in line for line in f["log"])

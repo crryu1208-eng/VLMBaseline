@@ -163,6 +163,9 @@ def test_a_held_session_the_localization_agrees_with_is_aligned(setup):
     assert all(r["state"] == "done" for r in st["steps"].values()), st["steps"]
     assert fake.calls[:3] == ["align:picked", "evidence:picked", "realign:picked"]
     assert "--candidate 1" in st["steps"]["realign:picked"]["command"]
+    # (run again, e.g. on a new base version, it clears the earlier alignment first: the tool refuses an existing one)
+    assert st["steps"]["realign:picked"]["command"].startswith("rm -rf ") and "aligned_to_lab_03 &&" in \
+        st["steps"]["realign:picked"]["command"]
     ev = json.loads((Path(cfg["work"]) / "sessions/picked/evidence.json").read_text())
     assert ev["picked"] == 1 and ev["candidates"][0]["median_m"] == 3.0 and ev["candidates"][1]["median_m"] == 0.0
     assert json.loads((Path(cfg["work"]) / "accepted.json").read_text())["accepted"] == ["picked"]

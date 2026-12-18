@@ -233,7 +233,7 @@ class Pipeline:
                                 [merged / "hydra/backend/ov_summary.json"], [ex / "hydra/backend/dsg.json"]))
         base = self.maps / c["base"] if c.get("base") else None
         out.append(Step("identity", "host", self.identity, [ex / "hydra/backend/dsg.json"] + ([base] if base else []),
-                        [w / "identity.json"]))
+                        [w / "identity.json"], conf={"candidate": c["candidate"], "base": c.get("base")}))
         out.append(Step("augment", "host", self.augment, [w / "identity.json"], [w / "augmented/objects_vlm.json",
                         w / "augmented/areas_vlm.json"], conf={"describe": c.get("describe")}))
         out.append(Step("reviews", "host", self.reviews, [w / "identity.json"] + ([c["reviews"]] if c.get("reviews") else []),
@@ -270,6 +270,7 @@ class Pipeline:
         ev = self._read(f"sessions/{n}/evidence.json") or {}
         if ev.get("picked") is not None:
             out.append(Step(f"realign:{n}", "container",
+                            f"rm -rf {self.box(d)}/aligned_to_{ref_name} && "  # (the tool refuses an existing output)
                             f"python3 {RT}/align_sessions.py {self.box(self.ref)} {self.box(d)} --ref-map {self.ref_map} "
                             f"--map rebuilt/levelled --candidate {int(ev['picked'])}", [d / "evidence.json"],
                             [d / f"aligned_to_{ref_name}/observations/frames.jsonl"]))
@@ -496,13 +497,48 @@ class Pipeline:
         """this repository's live/ and scripts copied into the container (localize_bag.sh, build_map.sh, bridge)."""
         if self.runner != self._shell:  # (a bound method is a new object each time: compared by ==)
             return
+        up = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True)
+        if up.stdout.strip() != "true":  # stopped: started for this run, stopped again after it
+            subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+            self.started_box = True
+            self.log(f"   ({CONTAINER} 컨테이너를 켰습니다: 흐름이 끝나면 끕니다)")
         subprocess.run(["docker", "exec", CONTAINER, "mkdir", "-p", TOOLS], check=True)
         for p in sorted((REPO / "vlmbaseline/live").glob("*.py")) + [REPO / "scripts/build_map.sh",
                                                                        REPO / "scripts/localize_bag.sh"]:
             subprocess.run(["docker", "cp", str(p), f"{CONTAINER}:{TOOLS}/"], check=True, capture_output=True)
 
+    def busy(self):
+        """Is a run of this work folder going on (here or in another process)?"""
+        import fcntl
+        try:
+            with open(self.work / "pipeline.lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
     def run(self, until=None, log=print):
-        """Run the steps not done (or done with other inputs). The state after it."""
+        """Run the steps not done (or done with other inputs). The state after it. One run of a work folder at a
+        time (a lock file: the command line and the server's page may both start one); the container, if it had to
+        be started, is stopped again after it."""
+        import fcntl
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.log, self.started_box = log, False
+        with open(self.work / "pipeline.lock", "a") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("이 후보의 흐름이 이미 돌고 있습니다") from None
+            try:
+                return self._run(until, log)
+            finally:
+                if self.started_box:
+                    subprocess.run(["docker", "stop", CONTAINER], capture_output=True)
+                    log(f"   ({CONTAINER} 컨테이너를 껐습니다)")
+
+    def _run(self, until, log):
         st = self.state()
         st["cfg"] = self.cfg
         rerun = False
@@ -566,7 +602,11 @@ def main():
         for n, r in p.state().get("steps", {}).items():
             print(f"{n:16s} {r['state']:8s} {r.get('sec', '')!s:>8} {r.get('error', '')}")
     else:
-        st = p.run(a.until)
+        try:
+            st = p.run(a.until)
+        except RuntimeError as e:
+            print(e)
+            raise SystemExit(2)
         bad = [n for n, r in st["steps"].items() if r["state"] == "failed"]
         raise SystemExit(1 if bad else 0)
 

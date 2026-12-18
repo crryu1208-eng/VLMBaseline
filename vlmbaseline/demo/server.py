@@ -48,7 +48,8 @@ ME = "나"  # the user when a page or pipeline does not say
 API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
              "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/reviews", "/api/maps/publish",
-             "/api/maps/rollback", "/api/devices/active_map", "/api/maps/checks")
+             "/api/maps/rollback", "/api/devices/active_map", "/api/maps/checks",
+             "/api/maps/flow")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
 GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
@@ -122,8 +123,10 @@ class _View(MutableMapping):
 
 class Demo:
     def __init__(self, scenes, model_id, aug, use_model=True, use_tts=True, use_stt=True, log=None, state=":memory:",
-                 team_code=None, maps=None, sessions=None):
+                 team_code=None, maps=None, sessions=None, flows=None):
         self.aug = Path(aug)
+        self.flows = flows  # the after-mission flows' configurations (maps/pipeline.py cfg.json), run from /check
+        self._flow = {}  # candidate -> the run this server started: {proc, by, t0, log}
         self.sessions_dir = sessions  # uploaded session bundles (sessions/upload.py): <sessions>/<user>/<session>/
         self.maps = maps  # map packages (vlmbaseline/maps/package.py): <maps>/<version>/; None = data/<scene> only
         self.log = log  # eventlog.EventLog or None
@@ -591,6 +594,136 @@ class Demo:
         return Path(self.maps) / ver if self.maps and re.fullmatch(r"[\w.\-]+", ver) and \
             (Path(self.maps) / ver / "manifest.json").is_file() else None
 
+    def unapplied(self, ver):
+        """The objects whose saved decision (<maps>/checks/<ver>.json) the package was not built with."""
+        d = self._pkg(ver)
+        if d is None or not (d / "objects_check.json").exists():
+            return []
+        rows = [r for r in json.loads((d / "objects_check.json").read_text())["objects"] if r["result"] == "pending"]
+        out = []
+        for rec in self._saved_checks(ver):
+            row = next((r for r in rows if rec["symbol"] in (r["symbol"], r.get("decided_as"))), None)
+            want = "remove" if rec["decision"] == "remove" else {"label": rec["label"]} if rec.get("label") else "keep"
+            if row is None or row.get("decision") != want:
+                out.append(rec["symbol"])
+        return out
+
+    # ------------------------------------------------------------ the after-mission flow, run from /check (stage 10)
+    def _runs(self):
+        if getattr(self, "_flow", None) is None:  # (a Demo made without __init__: tests)
+            self._flow = {}
+        return self._flow
+
+    def _flow_cfg(self, scene, ver):
+        """The flow configuration (in --flows) that makes candidate ver of scene, or None."""
+        if not getattr(self, "flows", None) or not re.fullmatch(r"[\w.\-]+", str(ver or "")):
+            return None
+        for f in sorted(Path(self.flows).glob("*.json")):
+            try:
+                c = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(c, dict) and c.get("candidate") == ver and c.get("scene", scene) == scene and "work" in c:
+                return f, c
+        return None
+
+    def _flow_busy(self, ver):
+        r = self._runs().get(ver)
+        if r is not None and r["proc"].poll() is None:
+            return True
+        found = None
+        for sc in self.idx:
+            found = found or self._flow_cfg(sc, ver)
+        if found is None:
+            return False
+        from vlmbaseline.maps.pipeline import Pipeline
+        return Pipeline(found[1]).busy()  # a run started on the command line
+
+    @staticmethod
+    def _flow_steps(c, st):
+        """The steps in the order they run (the plan, then any recorded and no longer planned), with when each
+        started (t0: the page tells this run's from an earlier one's)."""
+        rec = st.get("steps", {})
+        try:
+            from vlmbaseline.maps.pipeline import Pipeline
+            order = [x.name for x in Pipeline(c).steps()]
+        except Exception:  # noqa: BLE001  (a plan that cannot be made now: as recorded)
+            order = []
+        names = [n for n in order if n in rec] + [n for n in order if n not in rec] + [n for n in rec if n not in order]
+        return [{"name": n, **{x: rec.get(n, {}).get(x) for x in ("state", "where", "sec", "error", "t0")}}
+                | ({} if n in rec else {"state": "todo"}) for n in dict.fromkeys(names)]
+
+    def flow_get(self, scene, ver):
+        """GET /api/maps/flow?scene=&candidate=: the flow that makes this candidate: its steps (pipeline.json), whether
+        it runs, who started it, the end of its log."""
+        found = self._flow_cfg(scene, ver)
+        if found is None:
+            return {"status": "ok", "exists": False}
+        f, c = found
+        try:
+            st = json.loads((Path(c["work"]) / "pipeline.json").read_text())
+        except (OSError, ValueError):
+            st = {"steps": {}}
+        r = self._runs().get(ver)
+        if r is None:  # started before this server (re)started
+            try:
+                r = json.loads((Path(c["work"]) / "flow_run.json").read_text())
+                r = r if r.get("candidate") == ver else None
+            except (OSError, ValueError):
+                r = None
+        tail = []
+        if r is not None and Path(r["log"]).exists():
+            tail = Path(r["log"]).read_text(errors="replace").splitlines()[-12:]
+        running = self._flow_busy(ver)
+        failed = [x["name"] for x in self._flow_steps(c, st) if x["state"] == "failed"]
+        ex = r["proc"].poll() if r and "proc" in r else (None if running or not r else int(bool(failed)))
+        return {"status": "ok", "exists": True, "cfg": f.name, "running": running,
+                "started_by": r and r["by"], "started_t": r and r["t0"], "exit": ex,
+                "steps": self._flow_steps(c, st),
+                "published": (Path(self.maps) / "published" / ver).exists() if self.maps else False,
+                "unapplied": self.unapplied(ver), "log": tail}
+
+    def flow_run(self, scene, user, req):
+        """POST /api/maps/flow {candidate}: the leader runs the after-mission flow of a candidate again (after deciding
+        on its objects): `python -m vlmbaseline.maps.pipeline run <cfg>` here, its log under <work>/logs/. Not for a
+        version published already, not while it runs."""
+        import subprocess
+        import sys
+        team = self._teamsvc()
+        u = team.store.one("SELECT role FROM users WHERE name=?", (user,))
+        if team.team_code is not None and (u is None or u["role"] != "leader"):
+            return {"status": "rejected", "reason": "흐름은 지휘자만 시작할 수 있습니다"}
+        ver = str(req.get("candidate") or "")
+        found = self._flow_cfg(scene, ver)
+        if found is None:
+            return {"status": "rejected", "reason": f"이 판을 만드는 흐름 설정이 없습니다(--flows): {ver}"}
+        if self.maps and (Path(self.maps) / "published" / ver).exists():
+            return {"status": "rejected", "reason": "이미 발행한 판입니다: 새 판 이름의 흐름으로 만듭니다"}
+        if not hasattr(self, "_flow_lock"):
+            self._flow_lock = threading.Lock()
+        with self._flow_lock:
+            if self._flow_busy(ver):
+                return {"status": "rejected", "reason": "이 판의 흐름이 이미 돌고 있습니다"}
+            f, c = found
+            log = Path(c["work"]) / "logs" / f"flow_{time.strftime('%Y%m%d_%H%M%S')}.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(log, "w")
+            proc = subprocess.Popen([sys.executable, "-m", "vlmbaseline.maps.pipeline", "run", str(f)],
+                                    cwd=Path(__file__).resolve().parents[2], stdout=fh, stderr=subprocess.STDOUT)
+            fh.close()
+            self._runs()[ver] = {"proc": proc, "by": user, "t0": round(time.time(), 1), "log": str(log)}
+            # kept with the work too: a restarted server still says who started the run and where its log is
+            (Path(c["work"]) / "flow_run.json").write_text(json.dumps(
+                {"candidate": ver, "by": user, "t0": self._runs()[ver]["t0"], "log": str(log), "pid": proc.pid},
+                ensure_ascii=False))
+        self.ev("flow_started", scene=scene, user=user, candidate=ver, cfg=f.name)
+
+        def wait():
+            rc = proc.wait()
+            self.ev("flow_done", scene=scene, user=user, candidate=ver, exit=rc)
+        threading.Thread(target=wait, daemon=True).start()
+        return {"status": "ok", "candidate": ver, "log": log.name}
+
     def _mark_published(self, ver):
         """<maps>/published/<version>: a version once published is never built again under its name (the
         after-mission flow refuses to, maps/pipeline.py): devices may hold it as it was."""
@@ -625,6 +758,18 @@ class Demo:
                         "gate": g and {"ok": g.get("ok"), "checks": [{k: c.get(k) for k in ("check", "level", "ok")}
                                                                      for c in g.get("checks", [])]},
                         "check": oc and oc["counts"], "saved_checks": len(self._saved_checks(d.name))})
+        have = {v["map_version"] for v in out}
+        if getattr(self, "flows", None):  # candidates a flow makes, not built yet
+            for f in sorted(Path(self.flows).glob("*.json")):
+                try:
+                    c = json.loads(f.read_text())
+                except (OSError, ValueError):
+                    continue
+                if isinstance(c, dict) and c.get("candidate") and c.get("scene", scene) == scene and \
+                        c["candidate"] not in have and "work" in c:
+                    out.insert(0, {"map_version": c["candidate"], "base": c.get("base"), "created": None,
+                                   "published": False, "current": False, "gate": None, "check": None,
+                                   "saved_checks": len(self._saved_checks(c["candidate"])), "unbuilt": True})
         return {"versions": out, "current": cur and cur["map_version"]}
 
     def checks_get(self, scene, ver):
@@ -710,9 +855,13 @@ class Demo:
         forced = None
         if kind == "publish":  # the checks before publishing (6.14); a roll back goes to a version published before
             from vlmbaseline.maps.gate import valid
+            if self._flow_busy(ver):
+                return {"status": "rejected", "reason": "이 판을 만드는 흐름이 돌고 있습니다: 끝난 뒤 발행합니다"}
             g = valid(d)
             failed = (g or {}).get("failed") if g is not None else ["gate.json 없음 또는 다른 꾸러미의 것"]
             blocking = failed if g is None else [c["check"] for c in g["checks"] if c["level"] == "block" and not c["ok"]]
+            if self.unapplied(ver):  # decisions saved on /check the package was not built with (stage 10)
+                blocking = blocking + ["objects_unapplied"]
             if blocking:
                 reason = str(req.get("force_reason") or "").strip()
                 if not reason:
@@ -989,6 +1138,8 @@ def make_handler(demo: Demo):
                 return self._send(200, {"api_version": API_VERSION, "uploads": rows})
             if u.path == "/api/maps/versions" and qs.get("scene") in demo.idx:
                 return self._send(200, {"api_version": API_VERSION, **demo.map_versions_list(qs["scene"])})
+            if u.path == "/api/maps/flow" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, **demo.flow_get(qs["scene"], qs.get("candidate"))})
             if u.path == "/api/maps/checks" and qs.get("scene") in demo.idx:
                 return self._send(200, {"api_version": API_VERSION, **demo.checks_get(qs["scene"],
                                                                                       qs.get("map_version"))})
@@ -1079,6 +1230,10 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.review(req["scene"], demo.who(req), req)
+            if path == "/api/maps/flow":
+                if req.get("scene") not in demo.idx:
+                    return {"status": "rejected", "reason": "scene"}
+                return demo.flow_run(req["scene"], demo.who(req), req)
             if path == "/api/maps/checks":
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
@@ -1231,6 +1386,8 @@ def main():
                     help="address to listen on; another than this computer (the field network) needs --team-code")
     ap.add_argument("--team-code", default=None, help="team code to join (demo/team.py); none: an open team")
     ap.add_argument("--maps", default=None, help="map packages (vlmbaseline/maps/package.py): published versions")
+    ap.add_argument("--flows", default=None,
+                    help="folder of the after-mission flows' cfg.json (maps/pipeline.py): the leader runs them from /check")
     ap.add_argument("--sessions", default=None, help="where uploaded session bundles go (sessions/upload.py)")
     ap.add_argument("--state", default=":memory:",
                     help="SQLite file of the team's events, requests, assignments, observations (survives a restart)")
@@ -1244,7 +1401,7 @@ def main():
     log = None if a.no_log else EventLog(keep_audio=a.keep_audio)
     demo = Demo(a.scenes, a.model, a.aug, use_model=not a.no_model, use_tts=not a.no_tts, use_stt=not a.no_stt,
                 log=log, state=a.state, team_code=a.team_code, maps=a.maps,
-                sessions=a.sessions)
+                sessions=a.sessions, flows=a.flows)
     demo.ev("start", scenes=a.scenes, model=None if a.no_model else a.model, tts=not a.no_tts, stt=not a.no_stt,
             keep_audio=a.keep_audio)
     if log:
