@@ -40,6 +40,7 @@ data folder it mounts (/home/etri/hydra_data -> /root/data), paths are translate
     python -m vlmbaseline.maps.pipeline plan cfg.json      # the steps and their commands, nothing run
     python -m vlmbaseline.maps.pipeline run cfg.json [--until <step>]
     python -m vlmbaseline.maps.pipeline status cfg.json
+    python -m vlmbaseline.maps.pipeline clean <flows folder> [--apply]   # work folders that can go (and why)
 
 cfg.json: {"candidate": "lab_03-v2", "scene": "lab_03", "work": ".../hydra_data/pipeline/lab_03-v2",
            "maps": "outputs/maps", "base": "lab_03-v1", "reference": {"session": ".../realtime/lab_03",
@@ -51,7 +52,9 @@ cfg.json: {"candidate": "lab_03-v2", "scene": "lab_03", "work": ".../hydra_data/
            "base_record": "data/lab_03"  (optional: the export with the base version's check files, when its
                                           package has no removed_objects.json),
            "start_from": ".../pipeline/lab_03-v2"  (optional: the work folder of the version this one follows, copied
-                                          on the first run; the steps still valid there are not run again)}
+                                          on the first run; the steps still valid there are not run again),
+           "suggest": "Qwen/Qwen3.5-9B"  (optional: a VLM's suggestion on each new object for the leader, step
+                                          'suggest' after 'objects', maps/suggest.py)}
 """
 from __future__ import annotations
 
@@ -233,6 +236,11 @@ class Pipeline:
                                 + ([self.checks()] if self.checks() else [])
                                 + ([c["base_record"]] if c.get("base_record") else []),
                                 [w / "objects/objects_check.json"]))
+                if c.get("suggest"):  # a VLM's suggestion on each new object, for the leader (maps/suggest.py)
+                    from vlmbaseline.maps.suggest import PROMPT_V
+                    out.append(Step("suggest", "host", self.suggest, [w / "objects/objects_check.json"],
+                                    [w / "objects/check_views/suggest.json"],
+                                    conf={"model": c["suggest"], "prompt": PROMPT_V}))
                 ex = w / "objects"
             else:  # the merged graph changed: exported again
                 out.append(Step("export_ov", "container", f"rm -rf {self.box(ex)} && python3 {RT}/export_keyframes.py "
@@ -252,10 +260,11 @@ class Pipeline:
         for i, walk in enumerate(c.get("walks", [])):
             r = w / f"regress/{i}"
             out.append(Step(f"regress:{i}", "container",
-                            f"rm -rf {self.box(r)} && bash {TOOLS}/localize_bag.sh {self.box(pkg / 'rtabmap.db')} {self.box(walk)} "
-                            f"{self.box(pkg / 'align.json')} {self.box(r)} {c.get('rate', 1.0)}",
+                            f"rm -rf {self.box(r)} && bash {TOOLS}/localize_bag.sh {self.box(loc / 'map.db')} {self.box(walk)} "
+                            f"{self.box(w / 'align.json')} {self.box(r)} {c.get('rate', 1.0)}",
                             [loc / "map.db", w / "align.json", walk], [r / "poses.jsonl"], alone=True))
-            # (the map the package's rtabmap.db is made from: the package copy is new with every package)
+            # (the localization map the package carries byte for byte, and the alignment its align.json is made from;
+            # not the package's copies: a new version name or new decisions leave these, and the walk is not replayed)
         out.append(Step("gate", "host", self.gate, [pkg / "manifest.json"] + [w / f"regress/{i}/poses.jsonl"
                         for i in range(len(c.get("walks", [])))], [pkg / "gate.json"]))
         return out
@@ -337,20 +346,38 @@ class Pipeline:
                                    "export를 적으세요")
             rec = self.work / "base_removed.json"
             rec.write_text(json.dumps(OB.removed_record(self.cfg["base_record"]), ensure_ascii=False))
-        r = OB.build(self.work / "export", base / "export", self.work / "ov_new/dsg.json", self.work / "objects",
-                     self.work / "ov_new/ov_objects.json", self.checks(), rec)
-        # a picture of each pending object for the person's check (the server's check page; package check_views/)
-        from vlmbaseline.maps.report import views
-        pend = [o for o in r["objects"] if o["result"] == "pending"]
         cam = json.loads((self.work / "export/camera_calib.json").read_text())["sensors"]["camera"]
         frames = self.work / "merged/merged_poses/frames.jsonl"
-        ims = views(frames, cam, pend, raw=True) if pend and frames.exists() else []
+        new = set(self.accepted())
+        r = OB.build(self.work / "export", base / "export", self.work / "ov_new/dsg.json", self.work / "objects",
+                     self.work / "ov_new/ov_objects.json", self.checks(), rec, frames, cam, new)
+        # a picture of each object left to a person (the server's check page; package check_views/): a new one where
+        # it was seen best; a base one maybe gone, where the new sessions looked (<sym>_gone.jpg) and where the base
+        # session saw it (<sym>_gone.before.jpg)
+        from vlmbaseline.maps.report import views
+        pend = [o for o in r["objects"] if o["result"] == "pending"]
+        gone = [o for o in r["objects"] if o["result"] == "gone"]
         vd = self.work / "objects/check_views"
         vd.mkdir(parents=True, exist_ok=True)
-        for o, im in zip(pend, ims):
-            if im:
-                (vd / f"{o['symbol']}.jpg").write_bytes(im)
+        if frames.exists():
+            for objs, sessions, name in ((pend, None, "{}.jpg"), (gone, new, "{}_gone.jpg"),
+                                         (gone, {self.ref.name}, "{}_gone.before.jpg")):
+                for o, im in zip(objs, views(frames, cam, objs, raw=True, sessions=sessions) if objs else []):
+                    if im:
+                        (vd / name.format(o["symbol"])).write_bytes(im)
         (self.work / "objects_summary.json").write_text(json.dumps(r["counts"], ensure_ascii=False))
+
+    def suggest(self):
+        """The VLM's suggestions (a process of its own: the model on the GPU). Not having them stops nothing: the
+        leader decides anyway; the failure is written where the suggestions would be."""
+        v = self.work / "objects/check_views"
+        try:
+            self._py(["-m", "vlmbaseline.maps.suggest", str(self.work / "objects/objects_check.json"), str(v),
+                      "--base", str(self.maps / self.cfg["base"] / "export"), "--model", str(self.cfg["suggest"])])
+        except Exception as e:  # noqa: BLE001
+            (v / "suggest.json").write_text(json.dumps({"model": self.cfg["suggest"], "error": str(e)[-300:],
+                                                        "objects": {}}, ensure_ascii=False))
+            self.log(f"   (물체 제안을 만들지 못했습니다: 결정은 제안 없이 합니다) {str(e)[-120:]}")
 
     def checks(self):
         """A person's decisions on pending objects: cfg object_checks, else what the server's check page saved for
@@ -707,12 +734,134 @@ class Pipeline:
         return st
 
 
+def progress(cfg, st):
+    """The steps in the order they run (the plan, then any recorded and no longer planned), with when each
+    started (t0: the page tells this run's from an earlier one's). The check page shows these (demo/server.py, and
+    a worker's report, maps/worker.py)."""
+    rec = st.get("steps", {})
+    try:
+        order = [x.name for x in Pipeline(cfg).steps()]
+    except Exception:  # noqa: BLE001  (a plan that cannot be made now: as recorded)
+        order = []
+    names = [n for n in order if n in rec] + [n for n in order if n not in rec] + [n for n in rec if n not in order]
+    return [{"name": n, **{x: rec.get(n, {}).get(x) for x in ("state", "where", "sec", "error", "t0")}}
+            | ({} if n in rec else {"state": "todo"}) for n in dict.fromkeys(names)]
+
+
+def _published_at(marker):
+    """When a version was last published: the time the server wrote in its marker (demo/server.py), else the
+    marker file's time (an older marker)."""
+    try:
+        return float(marker.read_text().strip())
+    except (OSError, ValueError):
+        return marker.stat().st_mtime
+
+
+def _du(p):
+    n = 0
+    for root, _, files in os.walk(p):
+        for f in files:
+            try:
+                n += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return n
+
+
+def _rm_tree(p, log=print):
+    """Remove a work folder; parts the container wrote (root's) are removed in the container."""
+    import shutil
+    try:
+        shutil.rmtree(p)
+        return
+    except PermissionError:
+        pass
+    up = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER], capture_output=True, text=True)
+    started = up.stdout.strip() != "true"
+    if started:
+        subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    try:
+        subprocess.run(["docker", "exec", CONTAINER, "rm", "-rf", box(p)], check=True, capture_output=True)
+    finally:
+        if started:
+            subprocess.run(["docker", "stop", CONTAINER], capture_output=True)
+
+
+def clean(flows, maps, apply=False, log=print):
+    """Which work folders can go (stage 12). A folder is kept while it may still be needed:
+      - the folder of a candidate not yet published (unless a version was published after its last run: passed by);
+      - the folder of the newest published version: the next version starts from it (start_from);
+      - a folder a flow not run yet starts from, and any folder with a run going on.
+    The rest can go: a published version's package keeps everything a device needs, and a folder no flow
+    configuration uses any more (another one builds that version) is only history.
+    [(folder, size, keep, why)]; with apply, the folders that can go are removed."""
+    flows, maps = Path(flows), Path(maps)
+    cfgs = []
+    for f in sorted(flows.glob("*.json")):
+        try:
+            c = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(c, dict) and "work" in c and "candidate" in c:
+            cfgs.append(c)
+    pub = {m.name: _published_at(m) for m in (maps / "published").glob("*")} if (maps / "published").is_dir() else {}
+    newest = max(pub, key=pub.get) if pub else None
+    used = {}  # folder -> candidates whose flow uses it
+    for c in cfgs:
+        used.setdefault(Path(c["work"]).resolve(), []).append(c["candidate"])
+    starts = {Path(c["start_from"]).resolve() for c in cfgs
+              if c.get("start_from") and not (Path(c["work"]) / "pipeline.json").exists()}
+    folders = {Path(c["work"]).resolve() for c in cfgs if Path(c["work"]).exists()} | \
+        {Path(c["start_from"]).resolve() for c in cfgs if c.get("start_from") and Path(c["start_from"]).exists()}
+    folders |= {d.resolve() for d in flows.iterdir() if d.is_dir() and (d / "pipeline.json").exists()}
+    out = []
+    for d in sorted(folders):
+        try:
+            st = json.loads((d / "pipeline.json").read_text())
+            last = (st.get("cfg") or {}).get("candidate")
+            t = (d / "pipeline.json").stat().st_mtime
+        except (OSError, ValueError):
+            st, last, t = {}, None, 0
+        if Pipeline({"work": str(d), "maps": str(maps), "reference": {"session": str(d)}}).busy():
+            keep, why = True, "흐름이 돌고 있음"
+        elif d in starts:
+            keep, why = True, "아직 돌지 않은 흐름의 시작점(start_from)"
+        elif last and any(c["candidate"] == last and Path(c["work"]).resolve() != d for c in cfgs) and \
+                last not in used.get(d, []):
+            keep, why = False, f"마지막으로 만든 판 {last}의 흐름은 이제 다른 폴더를 씀"
+        elif d not in used:
+            keep, why = False, f"이 폴더를 쓰는 흐름 설정이 없음(마지막으로 만든 판 {last}은 다른 폴더에서 만듦)"
+        elif last in pub:
+            keep, why = (True, f"지금 최신 발행 판({last})의 폴더: 다음 판이 여기서 시작") if last == newest else \
+                (False, f"발행한 판 {last}: 꾸러미에 다 있고, 더 새 판({newest})이 발행됨")
+        elif newest and pub[newest] > t:
+            keep, why = False, f"발행되지 않은 후보 {last or used[d]}: 그 뒤에 {newest}이 발행됨"
+        else:
+            keep, why = True, f"발행되지 않은 후보 {last or used[d]}"
+        out.append((d, _du(d), keep, why))
+    for d, n, keep, why in out:
+        log(f"{'둠' if keep else '지워도 됨':6s} {n / 1e9:6.2f} GB  {d}  ({why})")
+    if apply:
+        for d, n, keep, why in out:
+            if not keep:
+                _rm_tree(d, log)
+                log(f"지웠습니다: {d}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("plan", "run", "status"))
+    ap.add_argument("cmd", choices=("plan", "run", "status", "clean"))
     ap.add_argument("cfg")
     ap.add_argument("--until")
+    ap.add_argument("--maps", help="clean: the maps folder (default: the cfgs')")
+    ap.add_argument("--apply", action="store_true", help="clean: remove the folders that can go (else only listed)")
     a = ap.parse_args()
+    if a.cmd == "clean":  # cfg: the folder of the flow configurations
+        maps = a.maps or next((json.loads(f.read_text()).get("maps") for f in sorted(Path(a.cfg).glob("*.json"))
+                               if "maps" in f.read_text()), None)
+        clean(a.cfg, maps, a.apply)
+        return
     p = Pipeline(json.loads(Path(a.cfg).read_text()))
     sys.stdout.reconfigure(line_buffering=True)
     if a.cmd == "plan":

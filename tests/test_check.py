@@ -98,7 +98,8 @@ def test_the_page_and_pictures_are_served_and_a_published_version_is_not_changed
     with urllib.request.urlopen(f"{base}/api/maps/lab_03-c/check_view?sym=O9003") as r:
         assert r.headers["Content-Type"] == "image/jpeg" and r.read() == JPEG
     assert call(base, "/api/maps/lab_03-c/check_view?sym=../../x")[0] == 404
-    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p1", "map_version": "lab_03-c"})[1]
+    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p1", "map_version": "lab_03-c",
+                                         "force_reason": "두 물체는 다음 판에서"})[1]
     assert r["status"] == "ok"
     r = decide(base, lead, "O9003", "keep")
     assert r["status"] == "rejected" and "발행한 판" in r["reason"]
@@ -124,7 +125,8 @@ def test_a_published_version_is_not_built_again(srv, tmp_path):
     from vlmbaseline.maps.pipeline import Pipeline
     d, base, root = srv
     lead = join(base, "L", "leader")
-    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p2", "map_version": "lab_03-c"})[1]
+    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p2", "map_version": "lab_03-c",
+                                         "force_reason": "두 물체는 다음 판에서"})[1]
     assert r["status"] == "ok" and (root / "published/lab_03-c").exists()
     p = Pipeline({"candidate": "lab_03-c", "work": str(tmp_path / "w"), "maps": str(root),
                   "reference": {"session": str(tmp_path / "ref")}})
@@ -138,8 +140,13 @@ def test_decisions_not_in_the_package_hold_publishing(srv):
     reason (the gate's 'objects_unapplied'), as a failed block check does."""
     d, base, root = srv
     lead = join(base, "L", "leader")
+    r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p2", "map_version": "lab_03-c"})[1]
+    assert r["status"] == "rejected" and "objects_undecided" in r["gate"]  # stage 12: nobody decided on the two
+    assert d.undecided("lab_03-c") == ["O9003", "O9004"]
     assert decide(base, lead, "O9003", "keep")["status"] == "ok"
-    assert d.unapplied("lab_03-c") == ["O9003"]
+    assert d.unapplied("lab_03-c") == ["O9003"] and d.undecided("lab_03-c") == ["O9004"]
+    assert decide(base, lead, "O9004", "remove")["status"] == "ok"
+    assert d.unapplied("lab_03-c") == ["O9003", "O9004"] and d.undecided("lab_03-c") == []
     r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p3", "map_version": "lab_03-c"})[1]
     assert r["status"] == "rejected" and "objects_unapplied" in r["gate"]
     r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p4", "map_version": "lab_03-c",
@@ -189,3 +196,29 @@ def test_the_leader_runs_the_flow_from_the_page(srv, tmp_path):
     assert any("choose" in line for line in f["log"])
     r = call(base, "/api/maps/flow/stop", {"scene": LAB, "token": lead, "candidate": "lab_03-c"})[1]
     assert r["status"] == "rejected" and "돌고 있지 않습니다" in r["reason"]
+
+
+def test_a_base_object_maybe_gone_is_decided_on_the_page(srv):
+    """Stage 12: rows 'gone' (base objects the new sessions looked at and did not find) are asked like new ones,
+    with kind 'gone': a new object under the same number keeps its own decision."""
+    d, base, root = srv
+    lead = join(base, "L", "leader")
+    f = root / "lab_03-c/objects_check.json"
+    oc = json.loads(f.read_text())
+    oc["objects"].append({"symbol": "O9003", "label": "cabinet", "result": "gone", "source": "ov", "xy": [20.0, -20.0],
+                          "center": [20.0, -20.0, 0.6], "size": [0.6, 0.5, 1.2], "looked": 30, "through": 28})
+    f.write_text(json.dumps(oc))
+    rows = call(base, f"/api/maps/checks?scene={LAB}&map_version=lab_03-c")[1]["objects"]
+    assert [(r["symbol"], r["result"]) for r in rows] == [("O9003", "pending"), ("O9004", "pending"), ("O9003", "gone")]
+    assert rows[2]["looked"] == 30 and rows[2]["view"] is False
+    assert d.undecided("lab_03-c") == ["O9003", "O9004", "O9003"]
+    assert decide(base, lead, "O9003", "keep")["status"] == "ok"  # the new chair
+    assert d.undecided("lab_03-c") == ["O9004", "O9003"]  # the gone one still open
+    r = call(base, "/api/maps/checks", {"scene": LAB, "token": lead, "map_version": "lab_03-c", "symbol": "O9003",
+                                        "decision": "remove", "kind": "gone", "label": "ignored"})[1]
+    assert r["status"] == "ok" and r["saved"] == 2
+    recs = load_decisions(root / "checks/lab_03-c.json")
+    assert sorted((x["kind"] if "kind" in x else "pending", x["decision"]) for x in recs) == [("gone", "remove"),
+                                                                                              ("pending", "keep")]
+    assert next(x for x in recs if x.get("kind") == "gone")["label"] is None
+    assert d.undecided("lab_03-c") == ["O9004"] and d.unapplied("lab_03-c") == ["O9003", "O9003"]

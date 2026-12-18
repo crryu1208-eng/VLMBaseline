@@ -22,7 +22,7 @@ import time
 
 from vlmbaseline.demo.store import Store
 
-ROLES = ("leader", "member", "observer")
+ROLES = ("leader", "member", "observer", "worker")  # worker: the computer that runs the flows (stage 12)
 ROLE_KO = {"leader": "지휘자", "member": "대원", "observer": "관찰자"}
 POSE_FRESH_S = 3.0  # a pose older than this is not 'now'
 CONTACT_S = 120.0  # no heartbeat for this long: contact lost

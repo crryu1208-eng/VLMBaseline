@@ -25,6 +25,10 @@ that again, under new numbers. So the candidate's objects are made from:
                    still read (by number only).
   removed record   what checks removed travels with every version (package removed_objects.json): the base
                    version's, + what a person removes now, so a thing removed once is not asked about again
+  gone?            a base object the new sessions did not see again, though their camera looked at its place
+                   (LOOK_MIN frames, nothing in front) and mostly saw through it (the depth behind its box): left to a
+                   person as 'gone' (stage 12): remove (it is not there any more) or keep (it is; the fusion missed
+                   it). Until decided it stays. A base object never looked at stays without a question.
 
     python -m vlmbaseline.maps.objects <candidate export> <base export> <fused dsg.json> <out export>
         [--fused-objects ov_objects.json] [--decisions checks.json]
@@ -107,10 +111,55 @@ def _record_of(n, why):
 
 
 SAME_SPOT_M = 0.05
+LOOK_MIN = 10       # new session frames that looked at a base object's place (nothing in front, 0.8-4 m, in view)
+GONE_SHARE = 0.6    # of those, the share that saw through it (depth behind its box): gone?
+ALIGN_ERR_M = 0.3   # how far a new session's frame may be off where it looks (alignment): 'through' around that
+
+
+def looked(objs, frames_jsonl, cam, sessions, every=2):
+    """For each object (Object), in the sessions' frames (every `every`th): how many looked at its place with nothing
+    in front, and how many of these saw through it. (looked, through) arrays."""
+    from PIL import Image
+    from vlmbaseline.maps.report import frames
+    n = len(objs)
+    look, through = np.zeros(n, int), np.zeros(n, int)
+    if not n:
+        return look, through
+    C = np.stack([o.center[:3] for o in objs])
+    half = np.array([float(np.max(o.size)) / 2 for o in objs])
+    W, H, fx, fy, cx, cy = (cam[k] for k in ("width", "height", "fx", "fy", "cx", "cy"))
+    for R, t, d, _, dep in frames(frames_jsonl, sessions)[::every]:
+        p = (C - t) @ R  # in the camera: R^T (c - t)
+        z = p[:, 2]
+        u, v = fx * p[:, 0] / np.maximum(z, 1e-3) + cx, fy * p[:, 1] / np.maximum(z, 1e-3) + cy
+        ok = np.flatnonzero((z > 0.8) & (z < 4.0) & (u > 0.1 * W) & (u < 0.9 * W) & (v > 0.1 * H) & (v < 0.9 * H))
+        if not len(ok):
+            continue
+        try:
+            D = np.asarray(Image.open(d / dep), np.float32) / 1000.0
+        except OSError:
+            continue
+        for i in ok:
+            pt = D[max(int(v[i]) - 2, 0):int(v[i]) + 3, max(int(u[i]) - 2, 0):int(u[i]) + 3]
+            pt = pt[pt > 0]
+            if not pt.size:
+                continue
+            dz = float(np.median(pt))
+            if dz < z[i] - half[i] - 0.3:
+                continue  # something in front: not looked at
+            look[i] += 1
+            # through: nothing at the object's depth anywhere it could be, the box and the alignment's error
+            # (ALIGN_ERR_M) around it; a thin thing on a wall next to an open door is otherwise 'seen through'
+            r = int(fx * (half[i] + ALIGN_ERR_M) / z[i])
+            win = D[max(int(v[i]) - r, 0):int(v[i]) + r + 1, max(int(u[i]) - r, 0):int(u[i]) + r + 1]
+            win = win[win > 0]
+            through[i] += bool(win.size) and float(np.percentile(win, 2)) > z[i] + half[i] + 0.3
+    return look, through
 
 
 def load_decisions(path):
-    """The decisions file as records {symbol, decision, label, center?, size?, emb?} (the old {symbol: d} form too)."""
+    """The decisions file as records {symbol, decision, label, center?, size?, emb?, kind?} (the old {symbol: d} form
+    too). kind 'gone': on a base object asked about as gone (by its symbol)."""
     if not path or not Path(path).exists():
         return []
     d = json.loads(Path(path).read_text())
@@ -177,15 +226,19 @@ def classify(new, base, removed):
     return "pending", hint
 
 
-def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decisions=None, removed=None):
+def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decisions=None, removed=None,
+          frames=None, cam=None, sessions=None):
     """removed: the base version's record of what checks removed (its package's removed_objects.json); None: read
     from the base export's check files. Writes <out>/removed_objects.json: that record + what this version's check
-    removed (carried again, or a person's 'remove'), for the next version."""
+    removed (carried again, or a person's 'remove'), for the next version. frames, cam, sessions: the merged frames,
+    the camera and the new sessions' names, to ask about base objects gone (none given: not asked)."""
     cand_export, base_export, out = Path(cand_export), Path(base_export), Path(out)
     g = json.loads((cand_export / "hydra/backend/dsg.json").read_text())
     base_g = json.loads((base_export / "hydra/backend/dsg.json").read_text())
     fused_g = json.loads(Path(fused_dsg).read_text())
     records = load_decisions(decisions)
+    gone_dec = {r["symbol"]: r for r in records if r.get("kind") == "gone"}
+    records = [r for r in records if r.get("kind") != "gone"]
     best = {}
     if fused_objects and Path(fused_objects).exists():
         best = {str(r["id"]): r for r in json.loads(Path(fused_objects).read_text())}
@@ -243,6 +296,27 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
                     keep_new.append((n, d.get("label")))
         rows.append(r)
 
+    # base objects not seen again whose place the new sessions looked at and saw through: gone? (a person decides)
+    gone_rm = set()
+    unseen = [b for b in base if b.symbol not in seen]
+    if frames and cam and sessions and Path(frames).exists():
+        look, thr = looked(unseen, frames, cam, sessions)
+        for b, n, m in zip(unseen, look, thr):
+            if n < LOOK_MIN or m < GONE_SHARE * n:
+                continue
+            r = {"symbol": b.symbol, "label": b.label, "source": b.source, "xy": [round(float(v), 2) for v in b.center[:2]],
+                 "center": [round(float(v), 3) for v in b.center[:3]], "size": [round(float(v), 2) for v in b.size],
+                 "n_obs": b.n_obs, "top3": b.top3, "result": "gone", "looked": int(n), "through": int(m)}
+            d = gone_dec.get(b.symbol)
+            if d is not None:
+                r["decision"] = d["decision"]
+                if d.get("by"):
+                    r["decided_by"] = d["by"]
+                if d["decision"] == "remove":
+                    gone_rm.add(b.symbol)
+            rows.append(r)
+    base_nodes = [n for n in base_nodes if _symbol(n["id"]) not in gone_rm]
+
     # the graph: candidate without its objects, + base objects + kept new ones, each under a floor place
     nodes = [n for n in g["nodes"] if _kind(n) != OBJECTS]
     kinds = {n["id"]: _kind(n) for n in g["nodes"]}
@@ -275,10 +349,10 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
         if f.name not in ("dsg.json", "dsg_with_mesh.json"):
             os.symlink(os.path.relpath(f.resolve(), out / "hydra/backend"), out / "hydra/backend" / f.name)
     (out / "hydra/backend/dsg.json").write_text(json.dumps(g2))
-    counts = {k: sum(r["result"] == k for r in rows) for k in ("seen", "removed", "pending")}
+    counts = {k: sum(r["result"] == k for r in rows) for k in ("seen", "removed", "pending", "gone")}
     pend = [r for r in rows if r["result"] == "pending"]
-    counts.update(decided=sum("decision" in r for r in pend), kept_new=len(keep_new), base=len(base_nodes),
-                  base_seen_again=len(seen), objects=added, unmatched=len(unmatched))
+    counts.update(decided=sum("decision" in r for r in pend), kept_new=len(keep_new), base=len(base),
+                  base_seen_again=len(seen), objects=added, unmatched=len(unmatched), gone_removed=len(gone_rm))
     rep = {"counts": counts, "objects": rows, "seen_again": seen,
            "unmatched": [{k: r.get(k) for k in ("symbol", "decision", "label", "center", "by")} for r in unmatched]}
     (out / "objects_check.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1))

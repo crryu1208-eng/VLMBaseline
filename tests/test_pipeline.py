@@ -160,8 +160,8 @@ def test_the_next_version_starts_from_the_previous_work_folder(setup):
     assert all(r["state"] == "done" for r in st["steps"].values()), st["steps"]
     new = Path(cfg3["work"])
     ran = [s.split()[1] for s in said if s.startswith("-> ")]
-    # (the walk replayed in the new name's package, as it would be in the same folder)
-    assert ran[0] == "identity" and fake3.calls == ["regress:0"]
+    # (the walk is not replayed: same localization map; stage 12)
+    assert ran[0] == "identity" and fake3.calls == []
     assert st["started_from"] == str(old.resolve()) and st["cfg"]["candidate"] == "lab_03-v3"
     for f in new.rglob("*"):  # nothing points back into the previous folder
         if f.is_symlink():
@@ -282,3 +282,52 @@ def test_a_running_flow_stops(tmp_path, kind):
         time.sleep(0.2)
         assert not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split()[2]
     assert Pipeline(cfg).busy() is False
+
+
+def test_which_work_folders_can_go(tmp_path):
+    """Stage 12: `pipeline clean` keeps what a next run may need and lists the rest (removed with apply)."""
+    import os
+    import time
+    from vlmbaseline.maps.pipeline import clean
+    flows, maps = tmp_path / "flows", tmp_path / "maps"
+    flows.mkdir()
+    (maps / "published").mkdir(parents=True)
+
+    def flow(name, cand, work, ran=None, start_from=None, t=0):
+        c = {"candidate": cand, "work": str(tmp_path / work), "maps": str(maps), "reference": {"session": "x"}}
+        if start_from:
+            c["start_from"] = str(tmp_path / start_from)
+        (flows / f"{name}.json").write_text(json.dumps(c))
+        if ran:
+            (tmp_path / work).mkdir(exist_ok=True)
+            f = tmp_path / work / "pipeline.json"
+            f.write_text(json.dumps({"steps": {}, "cfg": dict(c, candidate=ran)}))
+            os.utime(f, (t, t))
+
+    def publish(v, t):
+        (maps / "published" / v).touch()
+        os.utime(maps / "published" / v, (t, t))
+
+    now = time.time()
+    flow("v1", "s-v1", "w1", ran="s-v1", t=now - 500)           # published, an older one
+    flow("v2", "s-v2", "w2", ran="s-v3", t=now - 300)           # its folder last built v3, which has its own now
+    flow("v3", "s-v3", "w3", ran="s-v3", t=now - 200)           # the newest published
+    flow("x", "s-x", "wx", ran="s-x", t=now - 400)              # a candidate never published, passed by
+    flow("v4", "s-v4", "w4", ran="s-v4", t=now - 50)            # a candidate after the newest
+    flow("v5", "s-v5", "w5", start_from="w4")                   # not run yet: starts from w4
+    publish("s-v1", now - 450)
+    publish("s-v3", now - 100)
+    # the server writes when a version was published (its restart rewrites the markers: their file times are not it)
+    (maps / "published/s-v1").write_text(repr(now - 450))
+    (maps / "published/s-v3").write_text(repr(now - 100))
+    for v in ("s-v1", "s-v3"):
+        os.utime(maps / "published" / v, (now, now))
+    said = []
+    out = {d.name: (keep, why) for d, n, keep, why in clean(flows, maps, log=said.append)}
+    assert {k for k, (keep, _) in out.items() if keep} == {"w3", "w4"}
+    assert {k for k, (keep, _) in out.items() if not keep} == {"w1", "w2", "wx"}
+    assert "다음 판이 여기서 시작" in out["w3"][1] and "다른 폴더" in out["w2"][1] and "그 뒤에 s-v3" in out["wx"][1]
+    assert "start_from" in out["w4"][1] and len(said) == 5
+    assert all((tmp_path / w).exists() for w in out)  # listed only
+    clean(flows, maps, apply=True, log=lambda s: None)
+    assert sorted(p.name for p in tmp_path.glob("w*")) == ["w3", "w4"]

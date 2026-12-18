@@ -64,42 +64,58 @@ def _R(q):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-def views(frames_jsonl, cam, objs, width=300, raw=False):
-    """For each object (center, size), a JPEG (data URI; raw: its bytes) of the recorded frame that shows it best: box in front,
-    1-3.5 m away, its centre well inside the image and not hidden (the depth there within 0.4 m); box drawn."""
-    from PIL import Image, ImageDraw
+def frames(frames_jsonl, sessions=None):
+    """The recorded frames [(R, t, observations folder, rgb path, depth path)] (world_T_sensor: the corrected pose if
+    any); sessions: only frames of these sessions (the merged frames name theirs)."""
     fr = []
     for line in open(frames_jsonl):
         d = json.loads(line)
-        if d.get("status") != "written":
+        if d.get("status") != "written" or (sessions is not None and d.get("session") not in sessions):
             continue
         c = d.get("corrected") or {}
         T = c["world_T_sensor"] if c.get("status") == "ok" else d["world_T_sensor"]
         src = (d.get("source_observations") or str(Path(frames_jsonl).parent)).replace(BOX, HOST, 1)
         fr.append((_R(T["q_wxyz"]), np.asarray(T["t"]), Path(src), d["rgb_path"], d["depth_path"]))
+    return fr
+
+
+def views(frames_jsonl, cam, objs, width=300, raw=False, sessions=None):
+    """For each object (center, size), a JPEG (data URI; raw: its bytes) of the recorded frame that shows it best: box in front,
+    1-3.5 m away, its centre well inside the image and not hidden (the depth there within 0.4 m); box drawn.
+    sessions: from these sessions' frames only."""
+    from PIL import Image, ImageDraw
+    fr = frames(frames_jsonl, sessions)
     if not fr:
         return [None] * len(objs)
     Rs = np.stack([f[0] for f in fr]); ts = np.stack([f[1] for f in fr])
     W, H, fx, fy, cx, cy = (cam[k] for k in ("width", "height", "fx", "fy", "cx", "cy"))
     out = []
+    # (near, far, edge, depth must agree): first the clear view, the depth there the object's; then, for what has
+    # none (small things, lamps on the ceiling, big ones), nearer or farther and nearer the edge of the image, and
+    # only nothing in front of it (a small thing may not be in the depth, the wall behind it is)
+    tries = ((1.0, 3.5, 0.15, True), (0.5, 6.0, 0.05, False))
     for o in objs:
         c, sz = np.asarray(o["center"]), np.asarray(o["size"])
         p = np.einsum("nji,nj->ni", Rs, c - ts)  # in each camera: R^T (c - t)
         z = p[:, 2]
         u, v = fx * p[:, 0] / np.maximum(z, 1e-3) + cx, fy * p[:, 1] / np.maximum(z, 1e-3) + cy
-        ok = (z > 1.0) & (z < 3.5) & (u > 0.15 * W) & (u < 0.85 * W) & (v > 0.15 * H) & (v < 0.85 * H)
-        order = np.argsort(np.abs(z - 2.0) + np.hypot(u - W / 2, v - H / 2) / W)
         pick = None
-        for i in order[:400]:
-            if not ok[i]:
-                continue
-            try:
-                dep = np.asarray(Image.open(fr[i][2] / fr[i][4]))
-            except OSError:
-                continue
-            dz = dep[int(v[i]), int(u[i])] / 1000.0
-            if dz == 0 or abs(dz - z[i]) <= 0.4 + sz.max() / 2:
-                pick = i
+        for near, far, edge, agree in tries:
+            ok = (z > near) & (z < far + sz.max()) & (u > edge * W) & (u < (1 - edge) * W) & (v > edge * H) & \
+                (v < (1 - edge) * H)
+            order = np.argsort(np.abs(z - 2.0) + np.hypot(u - W / 2, v - H / 2) / W)
+            for i in order[:400]:
+                if not ok[i]:
+                    continue
+                try:
+                    dep = np.asarray(Image.open(fr[i][2] / fr[i][4]))
+                except OSError:
+                    continue
+                dz = dep[int(v[i]), int(u[i])] / 1000.0
+                if dz == 0 or (abs(dz - z[i]) <= 0.4 + sz.max() / 2 if agree else dz >= z[i] - 0.2 - sz.max() / 2):
+                    pick = i
+                    break
+            if pick is not None:
                 break
         if pick is None:
             out.append(None)

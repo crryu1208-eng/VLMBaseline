@@ -217,7 +217,7 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
     oc = pkg / "objects_check.json"  # objects new in this version left to a person (maps/objects.py)
     if oc.exists():
         ocr = json.loads(oc.read_text())
-        rows = [r for r in ocr["objects"] if r["result"] == "pending"]
+        rows = [r for r in ocr["objects"] if r["result"] in ("pending", "gone")]  # (gone: base objects, stage 12)
         left = [r["symbol"] for r in rows if "decision" not in r]
         lost = ocr.get("unmatched", [])  # a person's decisions no object of this fusion took
         add("objects_pending", not left and not lost, "warn", pending=len(rows), undecided=len(left), symbols=left[:20],

@@ -42,7 +42,13 @@ button:disabled{opacity:.5;cursor:default}
 .card .b{padding:10px 12px;display:grid;gap:6px;font-size:14px}
 .card .b b{font-size:16px}
 .card .b small{color:var(--mute);font-size:13px}
+.card.gone{grid-column:span 2;border-color:var(--warn)}
+.card .two{display:grid;grid-template-columns:1fr 1fr;gap:2px}
+.card figure{margin:0;position:relative}
+.card figcaption{position:absolute;left:6px;bottom:6px;background:rgb(0 0 0/.6);color:#fff;font-size:12px;padding:2px 6px;border-radius:4px}
+@media (max-width:560px){.card.gone{grid-column:auto}}
 .acts{display:flex;flex-wrap:wrap;gap:6px}
+.sug{font-size:13px;border-left:3px solid var(--cob);padding:2px 0 2px 8px;color:var(--ink)}
 .acts input{flex:1 1 9em;min-height:40px;border:1px solid var(--line);border-radius:6px;padding:0 8px;font:inherit;background:var(--bg);color:var(--ink)}
 .st{font-size:13px;color:var(--mute)}
 .st.todo{color:var(--warn);font-weight:600}
@@ -65,6 +71,7 @@ button:disabled{opacity:.5;cursor:default}
 .step small{opacity:.75;margin-left:4px}
 pre{background:var(--pale);border-radius:6px;padding:10px;font-size:12px;overflow:auto;max-height:14em;margin:10px 0 0}
 #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:6px;font-size:14px;display:none;max-width:90vw}
+#msg.bad{background:var(--bad);color:#fff;cursor:pointer}
 .empty{color:var(--mute);font-size:15px}
 </style>
 </head>
@@ -113,17 +120,27 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&
 const qs = new URLSearchParams(location.search);
 const NAME = {exits: "출구까지 길", islands: "떨어진 장소 조각(섬)", objects_kept: "기준 판 물체 유지", objects_pending: "사람 확인을 기다리는 물체",
   alignment: "세션 정합", localization: "위치 찾기 회귀", query_bench: "질의 벤치", identity: "영구 번호 변화", duplicates: "겹친 물체",
-  area_names: "구역 이름 변화", package: "꾸러미 검증", areas: "구역", objects_unapplied: "판에 안 들어간 결정"};
+  area_names: "구역 이름 변화", package: "꾸러미 검증", areas: "구역", objects_unapplied: "판에 안 들어간 결정",
+  objects_undecided: "아무도 정하지 않은 물체"};
 let S = {scene: null, ver: null, versions: []};
 $("user").value = qs.get("user") || qs.get("token") || localStorage.getItem("check-user") || "";
 $("user").onchange = () => localStorage.setItem("check-user", $("user").value.trim());
 function who() { const u = $("user").value.trim(); return {user: u, token: u}; }
-function say(t) { const m = $("msg"); m.textContent = t; m.style.display = "block"; clearTimeout(say.h); say.h = setTimeout(() => m.style.display = "none", 4000); }
-async function get(u) { const r = await fetch(u); return r.json(); }
-async function post(u, body) {
-  const r = await fetch(u, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...who(), scene: S.scene, ...body})});
-  return r.json();
+// a failure stays on screen (red, until clicked or 12 s): a decision that did not reach the server must be seen
+function say(t, bad) {
+  const m = $("msg"); m.textContent = t; m.classList.toggle("bad", !!bad); m.style.display = "block";
+  clearTimeout(say.h); say.h = setTimeout(() => m.style.display = "none", bad ? 12000 : 4000);
 }
+$("msg").onclick = () => $("msg").style.display = "none";
+async function call(u, opt) {  // never throws: a server not reached is an answer like any refusal
+  try {
+    const r = await fetch(u, opt);
+    try { return await r.json(); } catch { return {status: "error", reason: `서버 응답을 읽지 못했습니다(HTTP ${r.status})`}; }
+  } catch (e) { return {status: "error", reason: "서버에 닿지 않았습니다. 서버가 켜져 있는지 보고 다시 눌러 주세요"}; }
+}
+const get = u => call(u);
+const post = (u, body) => call(u, {method: "POST", headers: {"Content-Type": "application/json"},
+  body: JSON.stringify({...who(), scene: S.scene, ...body})});
 async function init() {
   const sc = await get("/api/scenes");
   $("scene").innerHTML = sc.scenes.map(s => `<option>${esc(s)}</option>`).join("");
@@ -156,6 +173,8 @@ async function showFlow() {
   $("flowSec").hidden = false;
   const sec = s => s == null ? "" : s >= 60 ? `${(s / 60).toFixed(1)}분` : `${s}초`;
   $("flowSub").textContent = `설정 ${f.cfg}` + (f.started_by ? ` · 마지막 시작 ${f.started_by}, ${new Date(f.started_t * 1000).toLocaleTimeString()}` : "")
+    + (f.worker ? ` · 작업자 ${f.worker}${f.worker_gone ? " (연락 끊김: 다시 연결되면 이어서 보고합니다)" : ""}` : "")
+    + (f.queued ? " · 작업자가 가져가기를 기다리는 중" : f.stopping ? " · 멈추는 중" : "")
     + (f.exit != null && !f.running ? (f.exit === 0 ? " · 끝남" : f.steps.some(t => t.state === "stopped") ? " · 멈춤" : ` · 실패(종료 코드 ${f.exit})`) : "");
   const old = t => f.started_t && t.t0 && t.t0 < f.started_t - 1 && t.state === "done";
   $("steps").innerHTML = f.steps.map(t => `<span class="step ${t.state} ${old(t) ? "old" : ""}" title="${esc(t.error || t.where || "")}${old(t) ? " (이전 실행 결과를 씀)" : ""}">${esc(t.name)}<small>${t.state === "running" ? "도는 중" : t.state === "todo" ? "할 것" : t.state === "stopped" ? "멈춤" : old(t) ? "그대로" : sec(t.sec)}</small></span>`).join("");
@@ -167,7 +186,7 @@ async function showFlow() {
   $("flowSt").textContent = f.published ? "발행한 판은 다시 만들지 않습니다" : f.running ? "단계가 바뀌면 여기 바로 나옵니다. 위치 찾기처럼 오래 걸리는 단계는 몇 분 걸립니다" : "";
   b.onclick = async () => {
     const r = await post("/api/maps/flow", {candidate: S.ver});
-    if (r.status !== "ok") { say(r.reason || r.status); return; }
+    if (r.status !== "ok") { say(r.reason || r.status, true); return; }
     say("흐름을 시작했습니다");
     showFlow();
   };
@@ -178,7 +197,7 @@ async function showFlow() {
     if (!confirm("돌고 있는 단계를 멈출까요? 다음에 돌리면 그 단계부터 다시 합니다.")) return;
     st.disabled = true;
     const r = await post("/api/maps/flow/stop", {candidate: S.ver});
-    if (r.status !== "ok") { say(r.reason || r.status); st.disabled = false; return; }
+    if (r.status !== "ok") { say(r.reason || r.status, true); st.disabled = false; return; }
     say("멈추는 중입니다");
     showFlow();
   };
@@ -205,20 +224,26 @@ async function showCheck() {
   $("ver").textContent = S.ver;
   if (r.status !== "ok") { $("cards").innerHTML = `<p class="empty">${esc(r.reason)}</p>`; return; }
   const c = r.counts;
-  $("checkSub").textContent = `새 세션이 본 물체 ${c.seen + c.removed + c.pending}개 중 ${c.seen}개는 기준 판 물체와 같고, ${c.removed}개는 기준 판 확인에서 지운 것과 같아 다시 지웠습니다. 남은 ${c.pending}개를 정해 주세요.`;
+  $("checkSub").textContent = `새 세션이 본 물체 ${c.seen + c.removed + c.pending}개 중 ${c.seen}개는 기준 판 물체와 같고, ${c.removed}개는 기준 판 확인에서 지운 것과 같아 다시 지웠습니다. 남은 ${c.pending}개를 정해 주세요.`
+    + (c.gone ? ` 또 기준 판 물체 ${c.gone}개는 새 세션이 그 자리를 봤는데 보이지 않았습니다(아래 '없어짐?'): 그대로 둘지 지울지 정해 주세요.` : "");
   const todo = r.objects.filter(o => !same(o.decision, o.saved)).length;
+  const none = r.objects.filter(o => !o.decision && !o.saved).map(o => o.symbol);
   const lost = r.unmatched.length;
   $("banner").innerHTML = (r.published ? '<div class="banner">이미 발행한 판이라 결정을 바꿀 수 없습니다. 결정은 다음 판에서 합니다.</div>' : "")
+    + (none.length && !r.published ? `<div class="banner todo">아직 아무도 정하지 않은 물체 ${none.length}개: ${none.map(esc).join(", ")}. 정하지 않으면 사유 없이 발행되지 않습니다.</div>` : "")
     + (todo ? `<div class="banner todo">저장한 결정 중 ${todo}개가 아직 이 판에 들어가지 않았습니다. 아래 '흐름 다시 돌리기'를 누르면 들어갑니다. 그 전에는 사유 없이 발행되지 않습니다.</div>` : "")
     + (lost ? `<div class="banner todo">이전 결정 ${lost}개는 이번 융합에서 같은 물체를 찾지 못했습니다: ${r.unmatched.map(u => esc(u.symbol)).join(", ")}</div>` : "");
   $("cards").innerHTML = r.objects.map(o => {
-    const img = o.view ? `<img loading="lazy" alt="${esc(o.label)} 사진" src="/api/maps/${encodeURIComponent(S.ver)}/check_view?sym=${o.symbol}">` : '<div class="noimg">잘 보이는 사진이 없습니다</div>';
+    const gone = o.result === "gone", src = w => `/api/maps/${encodeURIComponent(S.ver)}/check_view?sym=${o.symbol}${gone ? "&kind=gone" : ""}${w ? "&which=" + w : ""}`;
+    if (gone) return goneCard(o, src, r.published);
+    const img = o.view ? `<img loading="lazy" alt="${esc(o.label)} 사진" src="${src()}">` : '<div class="noimg">잘 보이는 사진이 없습니다</div>';
     const s = o.saved, ok = same(o.decision, s);
     const hint = o.hint ? ` · ${esc(o.hint.dist_m)} m 옆에 기준 판 ${esc(o.hint.label)}` : "";
     const cur = s ? (s.decision === "keep" && s.label ? "lab" : s.decision) : null;
     return `<div class="card" data-s="${o.symbol}">${img}<div class="b">
       <b>${esc(o.label)} <small>${o.symbol}</small></b>
       <small>${(o.top3 || []).length ? `후보 ${esc(o.top3.map(t => Array.isArray(t) ? t[0] : t).join(", "))} · ` : ""}${o.source === "hydra" ? "Hydra 물체 · " : ""}크기 ${(o.size || []).map(v => (+v).toFixed(1)).join("×")} m${o.n_obs ? ` · ${o.n_obs}번 봄` : ""}${hint}</small>
+      ${o.suggest && !o.suggest.error ? `<span class="sug">모델 제안: ${o.suggest.넣기 ? "넣기" : "지우기"} · ${esc(o.suggest.이름 || o.suggest.label)}${o.suggest.label && o.suggest.label !== o.label ? ` (${esc(o.suggest.label)})` : ""} — ${esc(o.suggest.이유)}</span>` : ""}
       <span class="st ${ok ? "" : "todo"}">판에는 ${label(o.decision)}${ok ? "" : ` → 저장된 결정 ${label(s)} (다음 실행에 들어감)`}${s && s.by ? ` · ${esc(s.by)}` : ""}${o.decided_as ? ` · 이전 번호 ${esc(o.decided_as)}` : ""}</span>
       <div class="acts">
         <button class="${cur === "keep" ? "on" : ""}" data-d="keep" ${r.published ? "disabled" : ""}>넣기</button>
@@ -230,13 +255,37 @@ async function showCheck() {
   }).join("");
   $("cards").querySelectorAll("button[data-d]").forEach(b => b.onclick = async () => {
     const card = b.closest(".card"), d = b.dataset.d;
-    const lab = card.querySelector("input").value.trim();
+    const lab = (card.querySelector("input") || {value: ""}).value.trim();
     if (d === "label" && !lab) { say("새 라벨을 적어 주세요"); return; }
-    const res = await post("/api/maps/checks", {map_version: S.ver, symbol: card.dataset.s, decision: d === "label" ? "keep" : d, label: d === "label" ? lab : null});
-    if (res.status !== "ok") { say(res.reason || res.status); return; }
+    const res = await post("/api/maps/checks", {map_version: S.ver, symbol: card.dataset.s, kind: card.dataset.k || "pending",
+      decision: d === "label" ? "keep" : d, label: d === "label" ? lab : null});
+    if (res.status !== "ok") {
+      const st = card.querySelector(".st");
+      st.classList.add("todo");
+      st.textContent = `저장 안 됨: ${res.reason || res.status}`;
+      say(`${card.dataset.s} 저장 안 됨: ${res.reason || res.status}`, true);
+      return;
+    }
     say(`${card.dataset.s}: ${d === "undo" ? "결정을 지웠습니다" : "저장했습니다"}`);
     load();
   });
+}
+// a base object the new sessions looked for and did not find: before (the base session) and now, keep or remove
+function goneCard(o, src, published) {
+  const s = o.saved, ok = (s ? s.decision : null) === (o.decision || null);
+  const said = d => !d ? "결정 안 함" : (d === "remove" || d.decision === "remove") ? "지움(없어짐)" : "그대로 둠";
+  const pic = (w, t) => `<figure>${(w === "before" ? o.before : o.view) ? `<img loading="lazy" alt="${esc(o.label)} ${t}" src="${src(w)}">` : '<div class="noimg">사진 없음</div>'}<figcaption>${t}</figcaption></figure>`;
+  const dis = published ? "disabled" : "";
+  return `<div class="card gone" data-s="${o.symbol}" data-k="gone"><div class="two">${pic("before", "전: 기준 세션")}${pic("", "지금: 새 세션")}</div><div class="b">
+    <b>없어짐? ${esc(o.label)} <small>${o.symbol}</small></b>
+    <small>기준 판 물체 · 크기 ${(o.size || []).map(v => (+v).toFixed(1)).join("×")} m · 새 세션이 그 자리를 ${o.looked}번 봤고 ${o.through}번은 비어 있었음</small>
+    <span class="st ${ok ? "" : "todo"}">판에는 ${said(o.decision)}${ok ? "" : ` → 저장된 결정 ${said(s)} (다음 실행에 들어감)`}${s && s.by ? ` · ${esc(s.by)}` : ""}</span>
+    <div class="acts">
+      <button class="${s && s.decision === "keep" ? "on" : ""}" data-d="keep" ${dis}>그대로 둠</button>
+      <button class="rm ${s && s.decision === "remove" ? "on" : ""}" data-d="remove" ${dis}>없어짐: 지우기</button>
+      ${s ? `<button data-d="undo" ${dis}>되돌리기</button>` : ""}
+    </div>
+  </div></div>`;
 }
 async function showGate() {
   const x = S.versions.find(v => v.map_version === S.ver);
@@ -254,7 +303,7 @@ async function showGate() {
     if (reason) body.force_reason = reason;
     body.req_id = `check-${S.ver}-${Date.now()}`;
     const res = await post(x.published ? "/api/maps/rollback" : "/api/maps/publish", body);
-    if (res.status !== "ok") { say(`발행 안 됨: ${res.reason || res.status}${res.gate ? " (" + res.gate.join(", ") + ")" : ""}`); return; }
+    if (res.status !== "ok") { say(`발행 안 됨: ${res.reason || res.status}${res.gate ? " (" + res.gate.map(g => NAME[g] || g).join(", ") + ")" : ""}`, true); return; }
     say(`${S.ver}를 발행했습니다. 기기들은 다음 동기화 때 내려받아 바꿉니다.`);
     load();
   };

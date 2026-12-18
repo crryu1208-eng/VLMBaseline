@@ -192,10 +192,11 @@ def _req(method, url, body=None, data=None, timeout=60):
         return json.loads(e.read())
 
 
-def upload(session, server, token, manifest=None, chunk=CHUNK, log=print):
-    """Send a session (manifest made here unless given); run again after a cut and it goes on. The final answer."""
+def upload(session, server, token, manifest=None, chunk=CHUNK, log=print, at="/api/sessions"):
+    """Send a session (manifest made here unless given); run again after a cut and it goes on. The final answer.
+    at: where (a worker's map package: /api/maps/upload, the same protocol)."""
     man = manifest or make_manifest(session, None)
-    b = _req("POST", f"{server}/api/sessions", {"token": token, "manifest": man})
+    b = _req("POST", f"{server}{at}", {"token": token, "manifest": man})
     if b.get("status") != "ok":
         return b
     uid = b["upload_id"]
@@ -205,13 +206,13 @@ def upload(session, server, token, manifest=None, chunk=CHUNK, log=print):
             while off < size:
                 fh.seek(off)
                 q = urllib.parse.urlencode({"token": token, "path": f["path"], "offset": off})
-                r = _req("PUT", f"{server}/api/sessions/{uid}?{q}", data=fh.read(chunk))
+                r = _req("PUT", f"{server}{at}/{uid}?{q}", data=fh.read(chunk))
                 if r.get("status") in ("ok", "conflict", "bad_hash"):
                     off = r["committed"] if not r.get("done") else size
                 else:
                     return r
         log(f"{f['path']}: {size} B")
-    return _req("POST", f"{server}/api/sessions/{uid}/done", {"token": token})
+    return _req("POST", f"{server}{at}/{uid}/done", {"token": token})
 
 
 def main():
