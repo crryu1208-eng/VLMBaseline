@@ -61,6 +61,7 @@ button:disabled{opacity:.5;cursor:default}
 .step.old{opacity:.55}
 .step.todo{border-style:dashed;color:var(--mute)}
 .step.failed{background:var(--bad);color:#fff;border-color:var(--bad)}
+.step.stopped{border-color:var(--bad);color:var(--bad)}
 .step small{opacity:.75;margin-left:4px}
 pre{background:var(--pale);border-radius:6px;padding:10px;font-size:12px;overflow:auto;max-height:14em;margin:10px 0 0}
 #msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:6px;font-size:14px;display:none;max-width:90vw}
@@ -93,7 +94,7 @@ pre{background:var(--pale);border-radius:6px;padding:10px;font-size:12px;overflo
     <p class="sub" id="flowSub"></p>
     <div class="steps" id="steps"></div>
     <pre id="flowLog" hidden></pre>
-    <div class="pub"><button class="pri" id="runFlow">흐름 다시 돌리기</button><span class="st" id="flowSt"></span></div>
+    <div class="pub"><button class="pri" id="runFlow">흐름 다시 돌리기</button><button id="stopFlow" hidden>멈추기</button><span class="st" id="flowSt"></span></div>
   </section>
   <section id="gateSec" hidden>
     <h2>검증 관문과 발행</h2>
@@ -155,9 +156,9 @@ async function showFlow() {
   $("flowSec").hidden = false;
   const sec = s => s == null ? "" : s >= 60 ? `${(s / 60).toFixed(1)}분` : `${s}초`;
   $("flowSub").textContent = `설정 ${f.cfg}` + (f.started_by ? ` · 마지막 시작 ${f.started_by}, ${new Date(f.started_t * 1000).toLocaleTimeString()}` : "")
-    + (f.exit != null && !f.running ? (f.exit === 0 ? " · 끝남" : ` · 실패(종료 코드 ${f.exit})`) : "");
+    + (f.exit != null && !f.running ? (f.exit === 0 ? " · 끝남" : f.steps.some(t => t.state === "stopped") ? " · 멈춤" : ` · 실패(종료 코드 ${f.exit})`) : "");
   const old = t => f.started_t && t.t0 && t.t0 < f.started_t - 1 && t.state === "done";
-  $("steps").innerHTML = f.steps.map(t => `<span class="step ${t.state} ${old(t) ? "old" : ""}" title="${esc(t.error || t.where || "")}${old(t) ? " (이전 실행 결과를 씀)" : ""}">${esc(t.name)}<small>${t.state === "running" ? "도는 중" : t.state === "todo" ? "할 것" : old(t) ? "그대로" : sec(t.sec)}</small></span>`).join("");
+  $("steps").innerHTML = f.steps.map(t => `<span class="step ${t.state} ${old(t) ? "old" : ""}" title="${esc(t.error || t.where || "")}${old(t) ? " (이전 실행 결과를 씀)" : ""}">${esc(t.name)}<small>${t.state === "running" ? "도는 중" : t.state === "todo" ? "할 것" : t.state === "stopped" ? "멈춤" : old(t) ? "그대로" : sec(t.sec)}</small></span>`).join("");
   $("flowLog").hidden = !f.log.length;
   $("flowLog").textContent = f.log.join("\n");
   const b = $("runFlow");
@@ -168,6 +169,17 @@ async function showFlow() {
     const r = await post("/api/maps/flow", {candidate: S.ver});
     if (r.status !== "ok") { say(r.reason || r.status); return; }
     say("흐름을 시작했습니다");
+    showFlow();
+  };
+  const st = $("stopFlow");
+  st.hidden = !f.running;
+  st.disabled = false;
+  st.onclick = async () => {
+    if (!confirm("돌고 있는 단계를 멈출까요? 다음에 돌리면 그 단계부터 다시 합니다.")) return;
+    st.disabled = true;
+    const r = await post("/api/maps/flow/stop", {candidate: S.ver});
+    if (r.status !== "ok") { say(r.reason || r.status); st.disabled = false; return; }
+    say("멈추는 중입니다");
     showFlow();
   };
   clearTimeout(showFlow.t);

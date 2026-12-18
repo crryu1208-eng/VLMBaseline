@@ -172,6 +172,9 @@ def test_the_leader_runs_the_flow_from_the_page(srv, tmp_path):
         assert call(base, f"/api/maps/flow?scene={LAB}&candidate=lab_03-c")[1]["running"]
         r = call(base, "/api/maps/publish", {"scene": LAB, "token": lead, "req_id": "p5", "map_version": "lab_03-c"})[1]
         assert r["status"] == "rejected" and "흐름이 돌고" in r["reason"]
+        stop = {"scene": LAB, "candidate": "lab_03-c"}
+        assert "지휘자만" in call(base, "/api/maps/flow/stop", dict(stop, token=a))[1]["reason"]
+        assert "명령줄" in call(base, "/api/maps/flow/stop", dict(stop, token=lead))[1]["reason"]  # not this server's
     r = call(base, "/api/maps/flow", {"scene": LAB, "token": lead, "candidate": "lab_03-c"})[1]
     assert r["status"] == "ok"
     for _ in range(300):
@@ -184,3 +187,5 @@ def test_the_leader_runs_the_flow_from_the_page(srv, tmp_path):
     assert list(steps)[:2] == ["judge", "choose"] and steps["judge"] == "done" and steps["choose"] == "failed"
     assert {v for k, v in steps.items() if k not in ("judge", "choose")} == {"todo"}  # the rest of the plan, to do
     assert any("choose" in line for line in f["log"])
+    r = call(base, "/api/maps/flow/stop", {"scene": LAB, "token": lead, "candidate": "lab_03-c"})[1]
+    assert r["status"] == "rejected" and "돌고 있지 않습니다" in r["reason"]

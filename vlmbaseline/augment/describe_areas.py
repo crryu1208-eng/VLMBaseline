@@ -114,10 +114,10 @@ def shape_text(sh):
 def area_table(idx, areas):
     """Per area: places, centre, neighbour areas, objects, keyframes taken inside."""
     owner = area_of_places(areas)
-    ids, cs = list(idx.adj), None
+    ids = list(owner)  # places in some area (islands are in none)
     cs = np.array([idx.place[p].center[:2] for p in ids])
     kf_in = {a: [] for a in areas}
-    for f in idx.s.keyframes:
+    for f in idx.s.keyframes if ids else ():
         x, y, _ = nav.pose_from_T(f.world_T_sensor)
         kf_in[owner[ids[int(np.linalg.norm(cs - [x, y], axis=1).argmin())]]].append(f)
     tab = {}

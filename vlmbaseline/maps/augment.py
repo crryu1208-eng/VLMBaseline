@@ -79,17 +79,27 @@ def plan(base_scene, base_ident, base_aug, scene, ident, base_map, model_revisio
 
 
 AREA_KEYS = ("이름", "종류", "설명", "용도", "특징")
-AREA_SHARE = 0.5  # of a new area's places on the floor of one old area: the same area (6.6: kept, with its name)
+AREAS_METHOD = "keep-base-areas"  # in the flow's augment step configuration: a new method makes the step run again
+AREA_NEAR_M = 0.5  # a new place this close to a place of the base version stays in that place's area (6.6)
+AREA_ATTACH_M = 3.5  # walking distance from such places within which a new place joins their area
 
 
-def plan_areas(base_idx, base_areas, idx, radius=7.0):
-    """Areas of a new version: the floor split as describe_areas does (no model), each new area matched to the old
-    area holding most of its places (within 0.5 m); a match keeps the old area's name and description (6.6), the
-    rest are jobs. ({area id: entry}, [area ids to describe])."""
+def plan_areas(base_idx, base_areas, idx, radius=7.0, min_places=12):
+    """Areas of a new version (6.6): every place within 0.5 m of a base version place keeps that place's area, and
+    the places within 3.5 m of walking of those join the nearest kept area; only the rest is split anew (as
+    describe_areas does, no model), and a new piece smaller than `min_places` joins the area it shares most edges
+    with. Kept areas keep their id, name and description; new areas get ids after the base's and are jobs. Places
+    off the largest connected piece (islands) are in no area, as split_areas leaves them.
+    ({area id: entry}, [area ids to describe])."""
+    from collections import Counter
+    from types import SimpleNamespace
+
     from vlmbaseline.augment.describe_areas import area_table
-    from vlmbaseline.spatial.areas import split_areas
-    areas = split_areas(idx, radius=radius)
-    tab = area_table(idx, areas)
+    from vlmbaseline.maps.gate import components
+    from vlmbaseline.spatial.areas import _multi_dijkstra, split_areas
+    comps = components(idx)
+    main = comps[0] if comps else set()
+    adj = {p: [(v, w) for v, w in idx.adj[p] if v in main] for p in main}
     oc, owner = [], []
     for a, r in base_areas.items():
         for p in r.get("places", []):
@@ -97,20 +107,42 @@ def plan_areas(base_idx, base_areas, idx, radius=7.0):
                 oc.append(base_idx.place[p].center[:2])
                 owner.append(a)
     oc = np.asarray(oc) if oc else np.zeros((0, 2))
+    keep = {}
+    for p in adj:
+        if len(oc):
+            d = np.linalg.norm(oc - idx.place[p].center[:2], axis=1)
+            k = int(d.argmin())
+            if d[k] <= AREA_NEAR_M:
+                keep[p] = owner[k]
+    groups, rest = {}, []
+    seeds = list(keep)
+    dist, near = _multi_dijkstra(adj, seeds) if seeds else ({}, {})
+    for p in adj:
+        if p in dist and dist[p] <= AREA_ATTACH_M:
+            groups.setdefault(keep[seeds[near[p]]], []).append(p)
+        else:
+            rest.append(p)
+    if rest:
+        inside = set(rest)
+        sub = {p: [(v, w) for v, w in adj[p] if v in inside] for p in rest}
+        pieces = split_areas(SimpleNamespace(adj=sub, place=idx.place), radius=radius, min_places=min_places)
+        nxt = max(list(base_areas) + list(groups) + [0]) + 1
+        where = {p: a for a, ps in groups.items() for p in ps}
+        for ps in pieces.values():
+            share = Counter(where[v] for p in ps for v, _ in adj[p] if v in where)
+            if len(ps) < min_places and share:
+                groups[share.most_common(1)[0][0]].extend(ps)
+            else:
+                groups[nxt] = list(ps)
+                nxt += 1
+    areas = {a: sorted(ps) for a, ps in sorted(groups.items())}
+    tab = area_table(idx, areas)
     out, jobs = {}, []
     for aid, t in tab.items():
         t.pop("kfs", None)
-        votes = {}
-        for p in t["places"]:
-            if len(oc):
-                d = np.linalg.norm(oc - idx.place[p].center[:2], axis=1)
-                k = int(d.argmin())
-                if d[k] <= 0.5:
-                    votes[owner[k]] = votes.get(owner[k], 0) + 1
-        best = max(votes.items(), key=lambda kv: kv[1]) if votes else None
-        old = base_areas.get(best[0]) if best else None
-        if best and best[1] >= AREA_SHARE * len(t["places"]) and old and old.get("ok"):
-            out[aid] = dict(t, **{k: old[k] for k in AREA_KEYS if k in old}, ok=True, carried_from=best[0])
+        old = base_areas.get(aid)
+        if old and old.get("ok"):
+            out[aid] = dict(t, **{k: old[k] for k in AREA_KEYS if k in old}, ok=True, carried_from=aid)
         else:
             out[aid] = dict(t, ok=False)
             jobs.append(aid)

@@ -144,6 +144,38 @@ def test_a_failed_step_is_taken_up_where_it_stopped(setup):
     assert json.loads((Path(cfg["work"]) / "accepted.json").read_text())["accepted"] == ["acc", "acc2"]
 
 
+def test_the_next_version_starts_from_the_previous_work_folder(setup):
+    """Each version its own work folder: the next one starts from a copy of the previous one's, so only what its
+    configuration changes runs (here the name: the host steps from the identities on, no container step)."""
+    cfg, tmp = setup
+    fake = Fake(tmp, work=cfg["work"])
+    Pipeline(cfg, fake).run(log=lambda s: None)
+    fake.calls.clear()
+    old = Path(cfg["work"])
+    cfg3 = dict(cfg, candidate="lab_03-v3", work=str(tmp / "work3"), start_from=str(old))
+    said = []
+    fake3 = Fake(tmp, work=cfg3["work"])
+    st = Pipeline(cfg3, fake3).run(log=said.append)
+    assert any("앞 작업 폴더 work에서 가져왔습니다" in s for s in said)
+    assert all(r["state"] == "done" for r in st["steps"].values()), st["steps"]
+    new = Path(cfg3["work"])
+    ran = [s.split()[1] for s in said if s.startswith("-> ")]
+    # (the walk replayed in the new name's package, as it would be in the same folder)
+    assert ran[0] == "identity" and fake3.calls == ["regress:0"]
+    assert st["started_from"] == str(old.resolve()) and st["cfg"]["candidate"] == "lab_03-v3"
+    for f in new.rglob("*"):  # nothing points back into the previous folder
+        if f.is_symlink():
+            assert f.exists() and old.resolve() not in f.resolve().parents, f
+        elif f.is_file() and "logs" not in f.parts and f.suffix in (".json", ".jsonl"):
+            t = f.read_text()
+            assert str(old) + "/" not in t and "/root/data/work/" not in t, f
+    assert json.loads((Path(cfg["maps"]) / "lab_03-v3/gate.json").read_text())["ok"]
+    assert json.loads((old / "pipeline.json").read_text())["cfg"]["candidate"] == "lab_03-v2"  # the old one kept
+    fake3 = Fake(tmp, work=cfg3["work"])
+    Pipeline(cfg3, fake3).run(log=lambda s: None)
+    assert fake3.calls == []
+
+
 def test_nothing_aligned_makes_no_candidate(setup):
     cfg, tmp = setup
     cfg = dict(cfg, sessions=[s for s in cfg["sessions"] if "held" in s or "bad" in s])
@@ -195,3 +227,58 @@ def test_small_pieces_are_islands_not_places_without_exit():
     idx.set_pose(*idx.place[next(p for p in idx.adj if p not in idx.islands)].center[:2], 0.0)
     r = idx.guide_me(goal=o.symbol)
     assert r.get("island") and not r["reachable"] and "이어지지 않은" in r["error"]
+
+
+STOP_SCRIPT = r'''
+import json, sys, time
+from pathlib import Path
+from vlmbaseline.maps import pipeline as P
+cfg = json.loads(Path(sys.argv[1]).read_text())
+kind = sys.argv[2]
+p = P.Pipeline(cfg)
+p.tools = lambda: None
+if kind == "shell":  # a command step: what it started is ended with it
+    p.steps = lambda: [P.Step("slow", "host", f"sleep 60 & echo $! > {cfg['work']}/child.pid; wait",
+                              outputs=[Path(cfg["work"]) / "never"]),
+                       P.Step("after", "host", lambda: None)]
+else:  # an in-process step
+    p.steps = lambda: [P.Step("slow", "host", lambda: time.sleep(60), outputs=[Path(cfg["work"]) / "never"])]
+print("started", flush=True)
+st = p.run()
+print(json.dumps(st["steps"]), flush=True)
+'''
+
+
+@pytest.mark.parametrize("kind", ["shell", "python"])
+def test_a_running_flow_stops(tmp_path, kind):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    cfg = {"candidate": "c", "scene": "s", "work": str(tmp_path / "w"), "maps": str(tmp_path / "maps"),
+           "reference": {"session": str(tmp_path / "ref")}, "sessions": [], "mounts": [[str(tmp_path), "/root/data"]]}
+    (tmp_path / "cfg.json").write_text(json.dumps(cfg))
+    (tmp_path / "s.py").write_text(STOP_SCRIPT)
+    proc = subprocess.Popen([sys.executable, str(tmp_path / "s.py"), str(tmp_path / "cfg.json"), kind],
+                            stdout=subprocess.PIPE, text=True, cwd=Path(__file__).resolve().parents[1],
+                            env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1])))
+    assert proc.stdout.readline().strip() == "started"
+    st = tmp_path / "w/pipeline.json"
+    for _ in range(100):
+        if st.exists() and json.loads(st.read_text())["steps"].get("slow", {}).get("state") == "running" and (
+                kind != "shell" or (tmp_path / "w/child.pid").exists()):
+            break
+        time.sleep(0.1)
+    time.sleep(0.3)
+    t0 = time.time()
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=20)
+    assert time.time() - t0 < 10
+    steps = json.loads(out.strip().splitlines()[-1])
+    assert steps["slow"]["state"] == "stopped" and "after" not in steps
+    if kind == "shell":  # the command's own children ended too
+        pid = int((tmp_path / "w/child.pid").read_text())
+        time.sleep(0.2)
+        assert not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split()[2]
+    assert Pipeline(cfg).busy() is False

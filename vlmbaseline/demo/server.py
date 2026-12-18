@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import threading
 import time
@@ -49,7 +50,7 @@ API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
              "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/reviews", "/api/maps/publish",
              "/api/maps/rollback", "/api/devices/active_map", "/api/maps/checks",
-             "/api/maps/flow")
+             "/api/maps/flow", "/api/maps/flow/stop")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
 GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
@@ -675,7 +676,7 @@ class Demo:
         if r is not None and Path(r["log"]).exists():
             tail = Path(r["log"]).read_text(errors="replace").splitlines()[-12:]
         running = self._flow_busy(ver)
-        failed = [x["name"] for x in self._flow_steps(c, st) if x["state"] == "failed"]
+        failed = [x["name"] for x in self._flow_steps(c, st) if x["state"] in ("failed", "stopped")]
         ex = r["proc"].poll() if r and "proc" in r else (None if running or not r else int(bool(failed)))
         return {"status": "ok", "exists": True, "cfg": f.name, "running": running,
                 "started_by": r and r["by"], "started_t": r and r["t0"], "exit": ex,
@@ -723,6 +724,36 @@ class Demo:
             self.ev("flow_done", scene=scene, user=user, candidate=ver, exit=rc)
         threading.Thread(target=wait, daemon=True).start()
         return {"status": "ok", "candidate": ver, "log": log.name}
+
+    def flow_stop(self, scene, user, req):
+        """POST /api/maps/flow/stop {candidate}: the leader stops the running flow of a candidate. The flow ends its
+        step (in the container too), records it 'stopped' and stops the container if it started it; the next run
+        starts again at that step."""
+        import signal
+        team = self._teamsvc()
+        u = team.store.one("SELECT role FROM users WHERE name=?", (user,))
+        if team.team_code is not None and (u is None or u["role"] != "leader"):
+            return {"status": "rejected", "reason": "흐름은 지휘자만 멈출 수 있습니다"}
+        ver = str(req.get("candidate") or "")
+        found = self._flow_cfg(scene, ver)
+        if found is None or not self._flow_busy(ver):
+            return {"status": "rejected", "reason": "이 판의 흐름은 돌고 있지 않습니다"}
+        r = self._runs().get(ver)
+        pid = r["proc"].pid if r else None
+        if pid is None:  # started before this server (re)started, or on the command line
+            try:
+                pid = int(json.loads((Path(found[1]["work"]) / "flow_run.json").read_text()).get("pid"))
+            except (OSError, ValueError, TypeError):
+                pid = None
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode() if pid else ""
+        except OSError:
+            cmd = ""
+        if "vlmbaseline.maps.pipeline" not in cmd or str(found[0]) not in cmd:
+            return {"status": "rejected", "reason": "이 흐름은 여기서 시작하지 않아 멈출 수 없습니다(명령줄에서 멈춥니다)"}
+        os.kill(pid, signal.SIGTERM)
+        self.ev("flow_stop", scene=scene, user=user, candidate=ver)
+        return {"status": "ok", "candidate": ver}
 
     def _mark_published(self, ver):
         """<maps>/published/<version>: a version once published is never built again under its name (the
@@ -1230,10 +1261,10 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.review(req["scene"], demo.who(req), req)
-            if path == "/api/maps/flow":
+            if path in ("/api/maps/flow", "/api/maps/flow/stop"):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
-                return demo.flow_run(req["scene"], demo.who(req), req)
+                return (demo.flow_run if path == "/api/maps/flow" else demo.flow_stop)(req["scene"], demo.who(req), req)
             if path == "/api/maps/checks":
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}

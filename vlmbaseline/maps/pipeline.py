@@ -49,7 +49,9 @@ cfg.json: {"candidate": "lab_03-v2", "scene": "lab_03", "work": ".../hydra_data/
            "object_checks": ".../checks.json"  (optional: a person's decisions on the pending objects; default
                                          <maps>/checks/<candidate>.json, what the server's check page saved),
            "base_record": "data/lab_03"  (optional: the export with the base version's check files, when its
-                                          package has no removed_objects.json)}
+                                          package has no removed_objects.json),
+           "start_from": ".../pipeline/lab_03-v2"  (optional: the work folder of the version this one follows, copied
+                                          on the first run; the steps still valid there are not run again)}
 """
 from __future__ import annotations
 
@@ -106,6 +108,10 @@ def fingerprint(paths, extra=None):
             else:
                 h.update(f"{f}:{st.st_size}:{st.st_mtime_ns}".encode())
     return h.hexdigest()[:16]
+
+
+class Stopped(Exception):
+    pass
 
 
 class Step:
@@ -167,6 +173,7 @@ class Pipeline:
         return d
 
     def steps(self):
+        from vlmbaseline.maps.augment import AREAS_METHOD
         c, w = self.cfg, self.work
         ref_name = self.ref.name
         out = [Step("judge", "host", self.judge, [*c["sessions"]], [w / "judge.json"],
@@ -235,7 +242,8 @@ class Pipeline:
         out.append(Step("identity", "host", self.identity, [ex / "hydra/backend/dsg.json"] + ([base] if base else []),
                         [w / "identity.json"], conf={"candidate": c["candidate"], "base": c.get("base")}))
         out.append(Step("augment", "host", self.augment, [w / "identity.json"], [w / "augmented/objects_vlm.json",
-                        w / "augmented/areas_vlm.json"], conf={"describe": c.get("describe")}))
+                        w / "augmented/areas_vlm.json"], conf={"describe": c.get("describe"),
+                                                                   "areas": AREAS_METHOD}))
         out.append(Step("reviews", "host", self.reviews, [w / "identity.json"] + ([c["reviews"]] if c.get("reviews") else []),
                         [w / "reviews.json"]))
         pkg = self.maps / c["candidate"]
@@ -484,14 +492,43 @@ class Pipeline:
             raise RuntimeError(f"{' '.join(args[:3])}: {r.stderr.strip()[-500:]}")
 
     # ------------------------------------------------------------ running
+    def _box_pid(self):
+        """Inside the container: the pid of the running step's process group (to stop it: `docker exec` does not
+        pass a signal on)."""
+        return f"/tmp/vlmflow_{hashlib.sha256(str(self.work).encode()).hexdigest()[:12]}.pid"
+
     def _shell(self, step, cmd):
         log = self.work / "logs" / f"{step.name.replace(':', '_')}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
-        argv = ["docker", "exec", CONTAINER, "bash", "-lc", cmd] if step.where == "container" else ["bash", "-c", cmd]
+        argv = (["docker", "exec", CONTAINER, "setsid", "--wait", "bash", "-lc", f"echo $$ > {self._box_pid()}; {cmd}"]
+                if step.where == "container" else ["bash", "-c", cmd])
         with open(log, "a") as f:
             f.write(f"\n== {time.strftime('%F %T')} {cmd}\n")
             f.flush()
-            return subprocess.run(argv, stdout=f, stderr=subprocess.STDOUT).returncode
+            self._child = (step, subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, start_new_session=True))
+            try:
+                return self._child[1].wait()
+            finally:
+                self._child = None
+
+    def _on_stop(self, signum, frame):
+        """SIGTERM (the leader's stop on the check page, or kill): the running command and what it started, in the
+        container too, are ended; the step is recorded 'stopped' and the run ends (the container stopped if this
+        run started it). An in-process step is interrupted where it is."""
+        import signal
+        self.stopping = True
+        ch = getattr(self, "_child", None)
+        if ch is None:
+            raise Stopped()
+        step, proc = ch
+        if step.where == "container":
+            subprocess.run(["docker", "exec", CONTAINER, "bash", "-c",
+                            f"kill -TERM -- -$(cat {self._box_pid()}) 2>/dev/null; sleep 2; "
+                            f"kill -KILL -- -$(cat {self._box_pid()}) 2>/dev/null; true"], capture_output=True)
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
     def tools(self):
         """this repository's live/ and scripts copied into the container (localize_bag.sh, build_map.sh, bridge)."""
@@ -531,12 +568,89 @@ class Pipeline:
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError("이 후보의 흐름이 이미 돌고 있습니다") from None
+            import signal
+            self.stopping, self._child = False, None
+            main_thread = __import__("threading").current_thread() is __import__("threading").main_thread()
+            old = signal.signal(signal.SIGTERM, self._on_stop) if main_thread else None
             try:
+                if self.cfg.get("start_from") and not self.state_file.exists():
+                    self.start_from(self.cfg["start_from"], log)
                 return self._run(until, log)
+            except Stopped:  # between steps
+                log("   멈췄습니다")
+                return self.state()
             finally:
+                if main_thread:
+                    signal.signal(signal.SIGTERM, old)
                 if self.started_box:
                     subprocess.run(["docker", "stop", CONTAINER], capture_output=True)
                     log(f"   ({CONTAINER} 컨테이너를 껐습니다)")
+
+    # ------------------------------------------------------------ a new version's work folder from the previous one
+    def valid(self):
+        """The steps whose recorded result still holds (done, same fingerprint, outputs there), as `run` would skip
+        them now."""
+        st, ok, rerun = self.state(), [], False
+        for step in self.steps():
+            rec = st["steps"].get(step.name, {})
+            if ((not rerun or step.alone) and rec.get("state") == "done"
+                    and rec.get("fp") == fingerprint(step.inputs, [step.command(), step.conf])
+                    and all(Path(o).exists() for o in step.outputs)):
+                ok.append(step.name)
+            else:
+                rerun = True
+        return ok
+
+    def start_from(self, src, log=print):
+        """cfg "start_from": the work folder of the version this one follows, copied into this (new) work folder:
+        paths in its records and links moved here, and the steps valid there recorded done here, so only what this
+        version's configuration changes runs (not the whole flow again). Each version keeps its own folder."""
+        import re
+        import shutil
+        src = Path(src).resolve()
+        try:
+            ost = json.loads((src / "pipeline.json").read_text())
+        except (OSError, ValueError):
+            raise RuntimeError(f"앞 작업 폴더에 흐름 기록이 없습니다: {src}") from None
+        ocfg = dict(ost.get("cfg") or {}, work=str(src))
+        old = Pipeline(ocfg, runner=self.runner)
+        if old.busy():
+            raise RuntimeError(f"앞 작업 폴더의 흐름이 돌고 있습니다: {src}")
+        keep = old.valid()
+        skip = {"pipeline.json", "pipeline.tmp", "pipeline.lock", "flow_run.json", "logs"}
+        for q in src.iterdir():
+            if q.name in skip:
+                continue
+            if q.is_dir() and not q.is_symlink():
+                shutil.copytree(q, self.work / q.name, symlinks=True, dirs_exist_ok=True)
+            else:
+                shutil.copy2(q, self.work / q.name, follow_symlinks=False)
+        pairs = [(str(src), str(self.work)), (self.box(src), self.box(self.work))]
+        pat = re.compile("|".join(re.escape(a) + r"(?=[/\"'\s,:]|$)" for a, _ in pairs))
+        to = dict(pairs)
+        for f in self.work.rglob("*"):
+            if f.is_symlink():
+                t = os.readlink(f)  # where it pointed from the old folder: inside it, the copy; else the same place
+                was = Path(t) if os.path.isabs(t) else Path(os.path.normpath(src / f.parent.relative_to(self.work) / t))
+                at = self.work / was.relative_to(src) if (was == src or src in was.parents) else was
+                f.unlink()
+                os.symlink(at if os.path.isabs(t) else os.path.relpath(at, f.parent), f)
+            elif f.is_file() and f.suffix in (".json", ".jsonl", ".yaml", ".yml", ".txt", ".csv") and \
+                    "logs" not in f.relative_to(self.work).parts and f.stat().st_size < 256 << 20:
+                txt = f.read_text(errors="surrogateescape")
+                new = pat.sub(lambda m: to[m.group(0)], txt)
+                if new != txt:
+                    stt = f.stat()
+                    f.write_text(new, errors="surrogateescape")
+                    os.utime(f, ns=(stt.st_atime_ns, stt.st_mtime_ns))
+        moved = Pipeline(dict(ocfg, work=str(self.work)), runner=self.runner)
+        steps = {}
+        for step in moved.steps():
+            if step.name in keep:
+                steps[step.name] = dict(ost["steps"][step.name], command=step.command(),
+                                        fp=fingerprint(step.inputs, [step.command(), step.conf]))
+        self._save({"steps": steps, "cfg": self.cfg, "started_from": str(src)})
+        log(f"   (앞 작업 폴더 {src.name}에서 가져왔습니다: 단계 {len(steps)}개는 그대로 씁니다)")
 
     def _run(self, until, log):
         st = self.state()
@@ -572,8 +686,15 @@ class Pipeline:
                     rc = self.runner(step, step.run)
                 missing = [str(o) for o in step.outputs if not Path(o).exists()]
                 err = f"exit {rc}" if rc else (f"no output: {missing}" if missing else None)
+            except Stopped:
+                err = "stopped"
             except Exception as e:
                 err = f"{type(e).__name__}: {e}"
+            if getattr(self, "stopping", False):
+                rec.update(state="stopped", sec=round(time.time() - t0, 1), error="멈춤")
+                self._save(st)
+                log("   멈췄습니다")
+                break
             rec.update(state="failed" if err else "done", sec=round(time.time() - t0, 1), **({"error": err} if err
                                                                                             else {}))
             self._save(st)
@@ -607,7 +728,7 @@ def main():
         except RuntimeError as e:
             print(e)
             raise SystemExit(2)
-        bad = [n for n, r in st["steps"].items() if r["state"] == "failed"]
+        bad = [n for n, r in st["steps"].items() if r["state"] in ("failed", "stopped")]
         raise SystemExit(1 if bad else 0)
 
 
