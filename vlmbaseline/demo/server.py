@@ -889,6 +889,32 @@ class Demo:
                 "unmatched": oc.get("unmatched", []), "published": bool(published)}
 
     def check(self, scene, user, req):
+        """Every decision the server is sent, taken or refused, is kept in check_log with the page and the request it
+        came from (stage 13): a decision missing later is found as never sent, sent and refused, or saved and lost.
+        A request sent again (the page's resend, the same req_id) once taken is answered as before, not saved
+        twice."""
+        team = self._teamsvc()
+        rid, page = str(req.get("req_id") or "")[:40] or None, str(req.get("page") or "")[:40] or None
+        done = rid and team.store.one("SELECT 1 FROM check_log WHERE req_id=? AND status='ok'", (rid,))
+        if done:
+            return {"status": "ok", "symbol": str(req.get("symbol") or "").upper(), "decision": req.get("decision"),
+                    "again": True, "req_id": rid}
+        r = self._check(scene, user, req)
+        with team.store.tx() as db:
+            db.execute("INSERT INTO check_log (t, scene, map_version, symbol, kind, decision, label, user, page, req_id, "
+                       "status, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (time.time(), scene, str(req.get("map_version") or ""), str(req.get("symbol") or "").upper(),
+                        str(req.get("kind") or "pending"), str(req.get("decision") or ""),
+                        (str(req.get("label") or "")[:60] or None), user, page, rid, r["status"], r.get("reason")))
+        return dict(r, req_id=rid)
+
+    def check_log(self, scene, ver, limit=300):
+        """GET /api/maps/check_log?scene=&map_version=: what the server was sent for a version, newest first."""
+        rows = self._teamsvc().store.all("SELECT t, symbol, kind, decision, label, user, page, req_id, status, reason FROM check_log "
+                              "WHERE scene=? AND map_version=? ORDER BY id DESC LIMIT ?", (scene, str(ver or ""), limit))
+        return {"status": "ok", "log": [dict(r) for r in rows]}
+
+    def _check(self, scene, user, req):
         """POST /api/maps/checks {map_version, symbol, decision: keep | remove | undo, label}: the leader's decision on
         a pending object of a candidate not yet published. Kept as a record of what the object is (place, size, look),
         so it still finds the object when the next run fuses and numbers them anew (maps/objects.py)."""
@@ -1240,6 +1266,8 @@ def make_handler(demo: Demo):
                 return self._send(200, {"api_version": API_VERSION, **demo.map_versions_list(qs["scene"])})
             if u.path == "/api/maps/flow" and qs.get("scene") in demo.idx:
                 return self._send(200, {"api_version": API_VERSION, **demo.flow_get(qs["scene"], qs.get("candidate"))})
+            if u.path == "/api/maps/check_log" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, **demo.check_log(qs["scene"], qs.get("map_version"))})
             if u.path == "/api/maps/checks" and qs.get("scene") in demo.idx:
                 return self._send(200, {"api_version": API_VERSION, **demo.checks_get(qs["scene"],
                                                                                       qs.get("map_version"))})

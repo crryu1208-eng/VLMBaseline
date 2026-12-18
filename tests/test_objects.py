@@ -63,7 +63,8 @@ def test_checked_objects_carried_new_ones_left_to_a_person(tmp_path):
     assert syms["O9004"].label == "potted plant" and "O9003" not in syms
     assert all(o.place in {p.id for p in s.places} for o in s.objects)  # each under a floor place of the candidate
     assert r["counts"] == {"seen": 1, "removed": 1, "pending": 2, "decided": 1, "kept_new": 1, "base": len(b.objects),
-                           "base_seen_again": 1, "objects": len(b.objects) + 1, "unmatched": 0, "gone": 0, "gone_removed": 0}
+                           "base_seen_again": 1, "objects": len(b.objects) + 1, "unmatched": 0, "gone": 0, "gone_removed": 0,
+                           "gone_unsure": 0}
     rec = json.loads((tmp_path / "out/removed_objects.json").read_text())  # travels with the candidate's package
     assert [r["symbol"] for r in rec] == ["fusion 77"] and rec[0]["emb"]
 
@@ -166,3 +167,50 @@ def test_a_base_object_gone_is_asked_about(tmp_path):
     # no frames given (an earlier flow): nothing asked
     r = build(cand, base, fd, tmp_path / "out")
     assert r["counts"]["gone"] == 0
+
+
+def test_a_place_never_a_surface_or_on_a_door_is_not_asked_about(tmp_path):
+    """Stage 13: seen through now proves nothing if the base session's own frames saw through it too (the object was
+    seen through a glass pane, or its depth was off), and a thing hanging on a door goes when the door opens: kept,
+    not asked, the reason listed."""
+    from types import SimpleNamespace as NS
+    from PIL import Image
+    from vlmbaseline.maps.objects import unsure_gone
+    base, cand = tmp_path / "base", tmp_path / "cand"
+    make_export(base, 0, 1)
+    make_export(cand, 5000, 2)
+    b = load_export(base)
+    fused = json.loads((cand / "hydra/backend/dsg.json").read_text())
+    fused["nodes"] = [n for n in fused["nodes"] if (n["layer"], n.get("partition", 0)) != OBJECTS]
+    fused["edges"] = []
+    fd = tmp_path / "fused.json"
+    fd.write_text(json.dumps(fused))
+    a = sorted(b.objects, key=lambda o: (o.center[0], o.center[1]))[0]
+    cam = {"width": 160, "height": 120, "fx": 120.0, "fy": 120.0, "cx": 80.0, "cy": 60.0}
+    obs = tmp_path / "obs"
+    (obs / "depth").mkdir(parents=True)
+
+    def run(base_depth):
+        rows = []
+        for k, (ses, depth_m) in enumerate([("new", 6.0)] * 24 + [("old", base_depth)] * 24):
+            f = f"depth/{k:04d}.png"
+            Image.fromarray(np.full((120, 160), int(depth_m * 1000), np.uint16)).save(obs / f)
+            rows.append({"status": "written", "session": ses, "world_T_sensor": _look_at(a.center),
+                         "source_observations": str(obs), "rgb_path": f, "depth_path": f})
+        frames = tmp_path / "frames.jsonl"
+        frames.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        r = build(cand, base, fd, tmp_path / "out", frames=frames, cam=cam, sessions={"new"}, base_sessions={"old"})
+        return {o["symbol"]: o for o in r["objects"] if o["result"] in ("gone", "gone_unsure")}[a.symbol], r
+
+    row, r = run(2.0)  # the base session saw a surface there: asked
+    assert row["result"] == "gone" and row["base_looked"] == 12 and row["base_through"] == 0
+    row, r = run(6.0)  # the base session saw through it too: not asked, kept
+    assert row["result"] == "gone_unsure" and row["why"] == "base_through" and row["base_through"] == 12
+    assert r["counts"]["gone"] == 0 and r["counts"]["gone_unsure"] >= 1  # (the others in view as well)
+    assert a.symbol in {o.symbol for o in load_export(tmp_path / "out").objects}
+    # on a door (the boxes 0.5 m apart or closer); a door is not judged by itself
+    o = NS(symbol="O1", label="card reader", center=np.array([0.0, 0, 1.2]), size=np.array([0.1, 0.1, 0.1]))
+    door = NS(symbol="O2", label="glass door", center=np.array([0.0, 0.6, 1.0]), size=np.array([0.9, 0.1, 2.0]))
+    far = NS(symbol="O3", label="door", center=np.array([0.0, 3.0, 1.0]), size=np.array([0.9, 0.1, 2.0]))
+    assert unsure_gone(o, [o, door], 20, 0) == "door" and unsure_gone(o, [o, far], 20, 0) is None
+    assert unsure_gone(door, [door], 20, 0) is None and unsure_gone(o, [o, far], 20, 10) == "base_through"

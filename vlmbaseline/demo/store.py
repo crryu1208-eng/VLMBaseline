@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS uploads (upload_id TEXT PRIMARY KEY, user TEXT, sessi
     manifest TEXT, state TEXT, validation TEXT, t REAL, UNIQUE (user, session_id));
 CREATE TABLE IF NOT EXISTS object_checks (check_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, map_version TEXT,
     symbol TEXT, decision TEXT, label TEXT, by TEXT, t REAL);
+CREATE TABLE IF NOT EXISTS check_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t REAL, scene TEXT, map_version TEXT,
+    symbol TEXT, kind TEXT, decision TEXT, label TEXT, user TEXT, page TEXT, req_id TEXT, status TEXT, reason TEXT);
+CREATE INDEX IF NOT EXISTS check_log_req ON check_log (req_id);
 CREATE TABLE IF NOT EXISTS review_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, subject_id TEXT,
     symbol TEXT, map_version TEXT, scope TEXT, value TEXT, evidence_ids TEXT, evidence_xy TEXT, reviewer TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS identity_changes (scene TEXT, candidate_version TEXT, op TEXT, inputs TEXT, outputs TEXT,

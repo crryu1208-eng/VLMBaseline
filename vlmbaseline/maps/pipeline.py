@@ -235,7 +235,7 @@ class Pipeline:
                 out.append(Step("objects", "host", self.objects, [ex / "hydra/backend/dsg.json", fo / "dsg.json"]
                                 + ([self.checks()] if self.checks() else [])
                                 + ([c["base_record"]] if c.get("base_record") else []),
-                                [w / "objects/objects_check.json"]))
+                                [w / "objects/objects_check.json"], conf={"gone": _gone_v()}))
                 if c.get("suggest"):  # a VLM's suggestion on each new object, for the leader (maps/suggest.py)
                     from vlmbaseline.maps.suggest import PROMPT_V
                     out.append(Step("suggest", "host", self.suggest, [w / "objects/objects_check.json"],
@@ -350,7 +350,7 @@ class Pipeline:
         frames = self.work / "merged/merged_poses/frames.jsonl"
         new = set(self.accepted())
         r = OB.build(self.work / "export", base / "export", self.work / "ov_new/dsg.json", self.work / "objects",
-                     self.work / "ov_new/ov_objects.json", self.checks(), rec, frames, cam, new)
+                     self.work / "ov_new/ov_objects.json", self.checks(), rec, frames, cam, new, {self.ref.name})
         # a picture of each object left to a person (the server's check page; package check_views/): a new one where
         # it was seen best; a base one maybe gone, where the new sessions looked (<sym>_gone.jpg) and where the base
         # session saw it (<sym>_gone.before.jpg)
@@ -732,6 +732,11 @@ class Pipeline:
             if until and step.name == until:
                 break
         return st
+
+
+def _gone_v():
+    from vlmbaseline.maps.objects import GONE_V
+    return GONE_V
 
 
 def progress(cfg, st):

@@ -36,6 +36,10 @@ button:disabled{opacity:.5;cursor:default}
 .banner{border-radius:8px;padding:12px 14px;background:var(--pale);font-size:15px}
 .banner.todo{border-left:4px solid var(--warn)}
 .banner code{font-size:13px;word-break:break-all}
+.banner button{margin-left:8px}
+#log table{border-collapse:collapse;font-size:13px;margin-top:8px;width:100%}
+#log td,#log th{border-bottom:1px solid var(--line,#ddd);padding:3px 6px;text-align:left}
+#log .no{color:var(--bad,#b00)}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:14px}
 .card{border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
 .card img,.card .noimg{width:100%;aspect-ratio:4/3;object-fit:cover;background:var(--pale);display:grid;place-items:center;color:var(--mute);font-size:13px}
@@ -95,6 +99,7 @@ pre{background:var(--pale);border-radius:6px;padding:10px;font-size:12px;overflo
     <p class="sub" id="checkSub"></p>
     <div id="banner"></div>
     <div class="cards" id="cards" style="margin-top:14px"></div>
+    <details id="logBox" style="margin-top:14px"><summary>결정 기록: 서버가 받은 요청</summary><div id="log"></div></details>
   </section>
   <section id="flowSec" hidden>
     <h2>임무 뒤 흐름</h2>
@@ -139,6 +144,45 @@ async function call(u, opt) {  // never throws: a server not reached is an answe
   } catch (e) { return {status: "error", reason: "서버에 닿지 않았습니다. 서버가 켜져 있는지 보고 다시 눌러 주세요"}; }
 }
 const get = u => call(u);
+// this browser's own record of what it sent (stage 13): each decision gets a request id, kept with what came of it;
+// on each load it is held up against what the server saved, so a decision lost on the way is shown and sent again
+const PAGE = Math.random().toString(36).slice(2, 10);
+const JOURNAL = "check-journal";
+function journal() { try { return JSON.parse(localStorage.getItem(JOURNAL) || "[]"); } catch { return []; } }
+function jsave(j) { try { localStorage.setItem(JOURNAL, JSON.stringify(j.slice(-500))); } catch {} }
+function jset(e) { const j = journal().filter(x => x.req_id !== e.req_id); j.push(e); jsave(j); }
+async function send(e) {  // a journal entry to the server (again: the same req_id, saved once)
+  jset({...e, state: "sent"});
+  const res = await post("/api/maps/checks", {map_version: e.ver, symbol: e.symbol, kind: e.kind, decision: e.decision,
+    label: e.label, req_id: e.req_id, page: PAGE});
+  jset({...e, state: res.status === "ok" ? "ok" : res.status === "error" ? "no_answer" : "rejected", reason: res.reason || null});
+  return res;
+}
+// per object, this browser's last word: sent and never answered, or taken and not what the server keeps now
+function unsettled(r) {
+  const last = {};
+  for (const e of journal()) if (e.scene === S.scene && e.ver === S.ver && e.state !== "rejected") last[e.kind + e.symbol] = e;
+  const out = [];
+  for (const e of Object.values(last)) {
+    const o = r.objects.find(x => x.symbol === e.symbol && (x.result === "gone" ? "gone" : "pending") === e.kind);
+    if (!o) continue;
+    const s = o.saved;
+    if (s && s.t && s.t * 1000 > e.t && s.by !== e.user) continue;  // someone decided after it: theirs stands
+    const want = e.decision === "undo" ? null : e.decision;
+    const has = s ? s.decision : null;
+    if (e.state !== "ok" || want !== has || (want === "keep" && (e.label || null) !== (s.label || null))) out.push({...e, has});
+  }
+  return out;
+}
+async function showLog() {
+  if (!$("logBox").open || !S.ver) return;
+  const r = await get(`/api/maps/check_log?scene=${encodeURIComponent(S.scene)}&map_version=${encodeURIComponent(S.ver)}`);
+  const t = x => new Date(x * 1000).toLocaleString("ko-KR", {hour12: false});
+  $("log").innerHTML = r.status !== "ok" ? `<p class="empty">${esc(r.reason)}</p>` : !r.log.length ? '<p class="empty">아직 받은 요청이 없습니다.</p>'
+    : `<table><tr><th>받은 때</th><th>물체</th><th>결정</th><th>누가</th><th>페이지·요청</th><th>결과</th></tr>${r.log.map(x =>
+      `<tr><td>${t(x.t)}</td><td>${esc(x.symbol)}${x.kind === "gone" ? " (없어짐?)" : ""}</td><td>${esc(x.decision)}${x.label ? " · " + esc(x.label) : ""}</td><td>${esc(x.user)}</td><td><small>${esc(x.page || "-")}${x.page === PAGE ? " (이 페이지)" : ""} · ${esc(x.req_id || "-")}</small></td><td class="${x.status === "ok" ? "" : "no"}">${x.status === "ok" ? "저장" : "거절: " + esc(x.reason || x.status)}</td></tr>`).join("")}</table>`;
+}
+$("logBox").ontoggle = showLog;
 const post = (u, body) => call(u, {method: "POST", headers: {"Content-Type": "application/json"},
   body: JSON.stringify({...who(), scene: S.scene, ...body})});
 async function init() {
@@ -225,13 +269,16 @@ async function showCheck() {
   if (r.status !== "ok") { $("cards").innerHTML = `<p class="empty">${esc(r.reason)}</p>`; return; }
   const c = r.counts;
   $("checkSub").textContent = `새 세션이 본 물체 ${c.seen + c.removed + c.pending}개 중 ${c.seen}개는 기준 판 물체와 같고, ${c.removed}개는 기준 판 확인에서 지운 것과 같아 다시 지웠습니다. 남은 ${c.pending}개를 정해 주세요.`
-    + (c.gone ? ` 또 기준 판 물체 ${c.gone}개는 새 세션이 그 자리를 봤는데 보이지 않았습니다(아래 '없어짐?'): 그대로 둘지 지울지 정해 주세요.` : "");
+    + (c.gone ? ` 또 기준 판 물체 ${c.gone}개는 새 세션이 그 자리를 봤는데 보이지 않았습니다(아래 '없어짐?'): 그대로 둘지 지울지 정해 주세요.` : "")
+    + (c.gone_unsure ? ` (보이지 않았지만 문에 붙었거나 기준 세션에서도 자리가 비어 보여 묻지 않고 둔 물체 ${c.gone_unsure}개)` : "");
   const todo = r.objects.filter(o => !same(o.decision, o.saved)).length;
   const none = r.objects.filter(o => !o.decision && !o.saved).map(o => o.symbol);
   const lost = r.unmatched.length;
+  const un = r.published ? [] : unsettled(r);
   $("banner").innerHTML = (r.published ? '<div class="banner">이미 발행한 판이라 결정을 바꿀 수 없습니다. 결정은 다음 판에서 합니다.</div>' : "")
     + (none.length && !r.published ? `<div class="banner todo">아직 아무도 정하지 않은 물체 ${none.length}개: ${none.map(esc).join(", ")}. 정하지 않으면 사유 없이 발행되지 않습니다.</div>` : "")
     + (todo ? `<div class="banner todo">저장한 결정 중 ${todo}개가 아직 이 판에 들어가지 않았습니다. 아래 '흐름 다시 돌리기'를 누르면 들어갑니다. 그 전에는 사유 없이 발행되지 않습니다.</div>` : "")
+    + (un.length ? `<div class="banner todo">이 브라우저에서 누른 결정 ${un.length}개가 서버 저장과 다릅니다: ${un.map(e => `${esc(e.symbol)} ${esc(e.decision)}${e.state === "ok" ? "(저장됐다고 답받음)" : "(답 못 받음)"}`).join(", ")}<button id="resend">다시 보내기</button></div>` : "")
     + (lost ? `<div class="banner todo">이전 결정 ${lost}개는 이번 융합에서 같은 물체를 찾지 못했습니다: ${r.unmatched.map(u => esc(u.symbol)).join(", ")}</div>` : "");
   $("cards").innerHTML = r.objects.map(o => {
     const gone = o.result === "gone", src = w => `/api/maps/${encodeURIComponent(S.ver)}/check_view?sym=${o.symbol}${gone ? "&kind=gone" : ""}${w ? "&which=" + w : ""}`;
@@ -253,12 +300,24 @@ async function showCheck() {
       <div class="acts"><input placeholder="라벨 고쳐 넣기" aria-label="${o.symbol} 새 라벨" value="${esc(cur === "lab" ? s.label : "")}" ${r.published ? "disabled" : ""}><button class="${cur === "lab" ? "on" : ""}" data-d="label" ${r.published ? "disabled" : ""}>라벨로 넣기</button></div>
     </div></div>`;
   }).join("");
+  if ($("resend")) $("resend").onclick = async () => {
+    let bad = 0;
+    for (const e of un) {
+      // answered and not kept by the server: a new request; never answered: the same one (saved once)
+      const res = await send(e.state === "ok" ? {...e, req_id: PAGE + "-" + Math.random().toString(36).slice(2, 10), t: Date.now()} : e);
+      if (res.status !== "ok") { bad++; say(`${e.symbol} 다시 보내지 못함: ${res.reason || res.status}`, true); }
+    }
+    if (!bad) say(`${un.length}개를 다시 보냈습니다`);
+    load();
+  };
+  showLog();
   $("cards").querySelectorAll("button[data-d]").forEach(b => b.onclick = async () => {
     const card = b.closest(".card"), d = b.dataset.d;
     const lab = (card.querySelector("input") || {value: ""}).value.trim();
     if (d === "label" && !lab) { say("새 라벨을 적어 주세요"); return; }
-    const res = await post("/api/maps/checks", {map_version: S.ver, symbol: card.dataset.s, kind: card.dataset.k || "pending",
-      decision: d === "label" ? "keep" : d, label: d === "label" ? lab : null});
+    const res = await send({req_id: PAGE + "-" + Math.random().toString(36).slice(2, 10), scene: S.scene, ver: S.ver,
+      symbol: card.dataset.s, kind: card.dataset.k || "pending", decision: d === "label" ? "keep" : d,
+      label: d === "label" ? lab : null, user: who().user, t: Date.now()});
     if (res.status !== "ok") {
       const st = card.querySelector(".st");
       st.classList.add("todo");

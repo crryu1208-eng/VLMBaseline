@@ -111,9 +111,32 @@ def _record_of(n, why):
 
 
 SAME_SPOT_M = 0.05
+GONE_V = 2          # the gone rules' version (a change reruns the objects step)
 LOOK_MIN = 10       # new session frames that looked at a base object's place (nothing in front, 0.8-4 m, in view)
 GONE_SHARE = 0.6    # of those, the share that saw through it (depth behind its box): gone?
 ALIGN_ERR_M = 0.3   # how far a new session's frame may be off where it looks (alignment): 'through' around that
+BASE_THROUGH = 0.3  # the base session's own frames saw through its place this often (or more): the place is not a
+                    # surface (seen through a glass pane, a depth error), so 'through' now says nothing (stage 13)
+DOOR_NEAR_M = 0.5   # this close to a base door's box (DOOR_LABELS): it may hang on the door, gone when it opens
+DOOR_LABELS = ("door", "elevator", "gate", "shutter")
+
+
+def _box_gap(a, b):
+    """The gap between two objects' boxes (0: they touch or overlap)."""
+    lo, hi = a.center[:3] - a.size / 2, a.center[:3] + a.size / 2
+    blo, bhi = b.center[:3] - b.size / 2, b.center[:3] + b.size / 2
+    return float(np.linalg.norm(np.maximum(0, np.maximum(blo - hi, lo - bhi))))
+
+
+def unsure_gone(o, base, look_b, thr_b):
+    """Why a base object the new sessions saw through is not asked about as gone, or None. Its place seen through by
+    the base session too (it never sat on a surface seen from there); or it may hang on a door (opened since)."""
+    if look_b and thr_b >= BASE_THROUGH * look_b:
+        return "base_through"
+    if any(any(k in d.label for k in DOOR_LABELS) and d.symbol != o.symbol and _box_gap(o, d) <= DOOR_NEAR_M
+           for d in base):
+        return "door"
+    return None
 
 
 def looked(objs, frames_jsonl, cam, sessions, every=2):
@@ -227,11 +250,12 @@ def classify(new, base, removed):
 
 
 def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decisions=None, removed=None,
-          frames=None, cam=None, sessions=None):
+          frames=None, cam=None, sessions=None, base_sessions=None):
     """removed: the base version's record of what checks removed (its package's removed_objects.json); None: read
     from the base export's check files. Writes <out>/removed_objects.json: that record + what this version's check
     removed (carried again, or a person's 'remove'), for the next version. frames, cam, sessions: the merged frames,
-    the camera and the new sessions' names, to ask about base objects gone (none given: not asked)."""
+    the camera and the new sessions' names, to ask about base objects gone (none given: not asked); base_sessions:
+    the base's own (its frames tell a place never seen as a surface)."""
     cand_export, base_export, out = Path(cand_export), Path(base_export), Path(out)
     g = json.loads((cand_export / "hydra/backend/dsg.json").read_text())
     base_g = json.loads((base_export / "hydra/backend/dsg.json").read_text())
@@ -301,12 +325,19 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
     unseen = [b for b in base if b.symbol not in seen]
     if frames and cam and sessions and Path(frames).exists():
         look, thr = looked(unseen, frames, cam, sessions)
-        for b, n, m in zip(unseen, look, thr):
-            if n < LOOK_MIN or m < GONE_SHARE * n:
-                continue
+        maybe = [i for i, (n, m) in enumerate(zip(look, thr)) if n >= LOOK_MIN and m >= GONE_SHARE * n]
+        lb, tb = looked([unseen[i] for i in maybe], frames, cam, base_sessions) if base_sessions and maybe else \
+            (np.zeros(len(maybe), int), np.zeros(len(maybe), int))
+        for i, nb, mb in zip(maybe, lb, tb):
+            b, n, m = unseen[i], look[i], thr[i]
             r = {"symbol": b.symbol, "label": b.label, "source": b.source, "xy": [round(float(v), 2) for v in b.center[:2]],
                  "center": [round(float(v), 3) for v in b.center[:3]], "size": [round(float(v), 2) for v in b.size],
-                 "n_obs": b.n_obs, "top3": b.top3, "result": "gone", "looked": int(n), "through": int(m)}
+                 "n_obs": b.n_obs, "top3": b.top3, "result": "gone", "looked": int(n), "through": int(m),
+                 "base_looked": int(nb), "base_through": int(mb)}
+            why = unsure_gone(b, base, int(nb), int(mb))
+            if why:  # not asked: kept, the reason listed
+                rows.append(dict(r, result="gone_unsure", why=why))
+                continue
             d = gone_dec.get(b.symbol)
             if d is not None:
                 r["decision"] = d["decision"]
@@ -349,7 +380,7 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
         if f.name not in ("dsg.json", "dsg_with_mesh.json"):
             os.symlink(os.path.relpath(f.resolve(), out / "hydra/backend"), out / "hydra/backend" / f.name)
     (out / "hydra/backend/dsg.json").write_text(json.dumps(g2))
-    counts = {k: sum(r["result"] == k for r in rows) for k in ("seen", "removed", "pending", "gone")}
+    counts = {k: sum(r["result"] == k for r in rows) for k in ("seen", "removed", "pending", "gone", "gone_unsure")}
     pend = [r for r in rows if r["result"] == "pending"]
     counts.update(decided=sum("decision" in r for r in pend), kept_new=len(keep_new), base=len(base),
                   base_seen_again=len(seen), objects=added, unmatched=len(unmatched), gone_removed=len(gone_rm))

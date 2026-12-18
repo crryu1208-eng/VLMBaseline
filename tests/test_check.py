@@ -222,3 +222,28 @@ def test_a_base_object_maybe_gone_is_decided_on_the_page(srv):
                                                                                               ("pending", "keep")]
     assert next(x for x in recs if x.get("kind") == "gone")["label"] is None
     assert d.undecided("lab_03-c") == ["O9004"] and d.unapplied("lab_03-c") == ["O9003", "O9003"]
+
+
+def test_every_decision_sent_is_logged_and_a_resend_is_saved_once(srv):
+    """Stage 13: the server keeps each decision request it got, taken or refused, with the page and request it came
+    from; the page's resend of a request (the same req_id) already taken is answered as before, not saved again."""
+    d, base, root = srv
+    a, lead = join(base, "A", "member"), join(base, "L", "leader")
+    req = {"scene": LAB, "token": lead, "map_version": "lab_03-c", "symbol": "O9003", "decision": "remove",
+           "req_id": "p1-r1", "page": "p1"}
+    r = call(base, "/api/maps/checks", req)[1]
+    assert r["status"] == "ok" and r["req_id"] == "p1-r1" and "again" not in r
+    assert call(base, "/api/maps/checks", dict(req, token=a, req_id="p2-r1", page="p2"))[1]["status"] == "rejected"
+    decide(base, lead, "O9004", "keep")  # an older page: no ids
+    # the leader keeps it meanwhile; the first request arrives again (a resend after no answer): not saved again
+    assert call(base, "/api/maps/checks", dict(req, decision="keep", req_id="p1-r2"))[1]["status"] == "ok"
+    r = call(base, "/api/maps/checks", req)[1]
+    assert r["status"] == "ok" and r["again"] is True
+    recs = {x["symbol"]: x for x in load_decisions(root / "checks/lab_03-c.json")}
+    assert recs["O9003"]["decision"] == "keep"
+    log = call(base, f"/api/maps/check_log?scene={LAB}&map_version=lab_03-c")[1]["log"]
+    assert [(x["symbol"], x["decision"], x["user"], x["status"], x["req_id"]) for x in log] == [
+        ("O9003", "keep", "L", "ok", "p1-r2"), ("O9004", "keep", "L", "ok", None),
+        ("O9003", "remove", "A", "rejected", "p2-r1"), ("O9003", "remove", "L", "ok", "p1-r1")]
+    assert "지휘자" in log[2]["reason"] and log[3]["page"] == "p1"
+    assert call(base, f"/api/maps/check_log?scene={LAB}&map_version=lab_03-x")[1]["log"] == []
