@@ -138,8 +138,9 @@ def test_a_failed_step_is_taken_up_where_it_stopped(setup):
     # a new session uploaded: judged, and everything from there done again
     cfg2 = dict(cfg, sessions=cfg["sessions"] + [str(write_session(tmp / "rec", "acc2"))])
     st = Pipeline(cfg2, fake).run(log=lambda s: None)
-    # (every step after one that runs runs again: the merge needs all of them)
-    assert fake.calls == ["align:acc", "align:held", "evidence:held", "align:acc2", "merge", "export", "regress:0"]
+    # (every step after one that runs runs again: the merge needs all of them; but the walks are replayed only when
+    # the localization map changed, and here it is a given one)
+    assert fake.calls == ["align:acc", "align:held", "evidence:held", "align:acc2", "merge", "export"]
     assert json.loads((Path(cfg["work"]) / "accepted.json").read_text())["accepted"] == ["acc", "acc2"]
 
 

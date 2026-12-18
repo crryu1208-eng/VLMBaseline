@@ -15,8 +15,14 @@ that again, under new numbers. So the candidate's objects are made from:
                      - an object removed in the base version's check (ov_objects.json `removed`, its check code; Hydra
                        objects in closed_removed.json) -> removed again, with that reason
                      - else -> pending: a person decides (objects_check.json), with what it is near
-  decisions        {symbol: "keep" | "remove" | {"label": word}} (cfg object_checks): kept ones go in with their
-                   label; pending ones without a decision stay out of the candidate (the gate counts them)
+  decisions        a person's decisions on pending objects (cfg object_checks; the server's check page writes them,
+                   stage 9): {"decisions": [{symbol, decision "keep" | "remove", label, center, size, emb, by, t}]}.
+                   Each names the object by what it is, not only by its number: a new fusion numbers objects anew,
+                   so a decision goes to the pending object with its symbol at the same spot, else to the one that is
+                   the same thing (identity.same_thing 'yes') nearest to it; one never left over is reported
+                   (`unmatched`). Kept ones go in with their label; pending ones without a decision stay out of the
+                   candidate (the gate counts them). The old form {symbol: "keep" | "remove" | {"label": word}} is
+                   still read (by number only).
   removed record   what checks removed travels with every version (package removed_objects.json): the base
                    version's, + what a person removes now, so a thing removed once is not asked about again
 
@@ -100,6 +106,61 @@ def _record_of(n, why):
             "emb": base64.b64encode(np.asarray(f, np.float16).tobytes()).decode() if f else None, "why": why}
 
 
+SAME_SPOT_M = 0.05
+
+
+def load_decisions(path):
+    """The decisions file as records {symbol, decision, label, center?, size?, emb?} (the old {symbol: d} form too)."""
+    if not path or not Path(path).exists():
+        return []
+    d = json.loads(Path(path).read_text())
+    if isinstance(d, dict) and "decisions" in d:
+        return [r for r in d["decisions"] if r.get("decision") in ("keep", "remove")]
+    out = []
+    for sym, v in d.items():
+        lab = v.get("label") if isinstance(v, dict) else None
+        out.append({"symbol": sym, "decision": "remove" if v == "remove" else "keep", "label": lab})
+    return out
+
+
+def match_decisions(pending, records):
+    """{symbol of a pending object: record}; and the records no pending object took. pending: [(symbol, Object)]."""
+    got, left = {}, []
+    free = dict(pending)
+    for r in records:
+        if "center" not in r:  # by number only
+            if r["symbol"] in free:
+                got[r["symbol"]] = r
+                free.pop(r["symbol"])
+            else:
+                left.append(r)
+            continue
+        c = np.asarray(r["center"], float)
+        o = free.get(r["symbol"])
+        if o is not None and np.linalg.norm(o.center[:3] - c[:3]) <= SAME_SPOT_M:
+            got[r["symbol"]] = r
+            free.pop(r["symbol"])
+            continue
+        ro = _as_objects([{**r, "why": "", "label": r.get("orig_label") or r.get("label") or ""}])[0]
+        best = None
+        for sym, o in free.items():
+            if same_thing(ro, o) == "yes":
+                d = float(np.linalg.norm(o.center[:3] - c[:3]))
+                if best is None or d < best[0]:
+                    best = (d, sym)
+        if best is None:
+            left.append(r)
+        else:
+            got[best[1]] = r
+            free.pop(best[1])
+    return got, left
+
+
+def _emb(n):
+    f = (n["attributes"].get("semantic_feature") or {}).get("data")
+    return base64.b64encode(np.asarray(f, np.float16).tobytes()).decode() if f else None
+
+
 def classify(new, base, removed):
     """('seen', base object) | ('removed', removed object) | ('pending', hint)."""
     near = sorted(base, key=lambda b: float(np.linalg.norm(b.center[:2] - new.center[:2])))
@@ -124,7 +185,7 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
     g = json.loads((cand_export / "hydra/backend/dsg.json").read_text())
     base_g = json.loads((base_export / "hydra/backend/dsg.json").read_text())
     fused_g = json.loads(Path(fused_dsg).read_text())
-    dec = json.loads(Path(decisions).read_text()) if decisions and Path(decisions).exists() else {}
+    records = load_decisions(decisions)
     best = {}
     if fused_objects and Path(fused_objects).exists():
         best = {str(r["id"]): r for r in json.loads(Path(fused_objects).read_text())}
@@ -146,11 +207,14 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
     newly = []
     rows, seen = [], {}
     keep_new = []
+    found = []
     for n in fused_g["nodes"]:
         if _kind(n) != OBJECTS:
             continue
         o = _obj(n)
-        k, x = classify(o, base, removed)
+        found.append((n, o, *classify(o, base, removed)))
+    dec, unmatched = match_decisions([(o.symbol, o) for n, o, k, x in found if k == "pending"], records)
+    for n, o, k, x in found:
         ov = (n["attributes"].get("metadata") or {}).get("ov") or {}
         r = {"symbol": o.symbol, "label": o.label, "source": o.source, "xy": [round(float(v), 2) for v in o.center[:2]],
              "center": [round(float(v), 3) for v in o.center[:3]],
@@ -164,15 +228,19 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
         elif k == "removed":
             r["why"], r["as"] = x.why, x.symbol
         else:
-            r["hint"] = x
+            r["hint"], r["emb"] = x, _emb(n)
             d = dec.get(o.symbol)
             if d is not None:
-                r["decision"] = d
-                if d == "remove":
+                r["decision"] = ("remove" if d["decision"] == "remove" else {"label": d["label"]} if d.get("label")
+                                 else "keep")
+                if d.get("by"):
+                    r["decided_by"] = d["by"]
+                if d["symbol"] != o.symbol:
+                    r["decided_as"] = d["symbol"]  # decided on an earlier fusion's number
+                if d["decision"] == "remove":
                     newly.append(_record_of(n, "사람 확인에서 지움"))
-                if d == "keep" or isinstance(d, dict):
-                    lab = d.get("label") if isinstance(d, dict) else None
-                    keep_new.append((n, lab))
+                else:
+                    keep_new.append((n, d.get("label")))
         rows.append(r)
 
     # the graph: candidate without its objects, + base objects + kept new ones, each under a floor place
@@ -210,8 +278,9 @@ def build(cand_export, base_export, fused_dsg, out, fused_objects=None, decision
     counts = {k: sum(r["result"] == k for r in rows) for k in ("seen", "removed", "pending")}
     pend = [r for r in rows if r["result"] == "pending"]
     counts.update(decided=sum("decision" in r for r in pend), kept_new=len(keep_new), base=len(base_nodes),
-                  base_seen_again=len(seen), objects=added)
-    rep = {"counts": counts, "objects": rows, "seen_again": seen}
+                  base_seen_again=len(seen), objects=added, unmatched=len(unmatched))
+    rep = {"counts": counts, "objects": rows, "seen_again": seen,
+           "unmatched": [{k: r.get(k) for k in ("symbol", "decision", "label", "center", "by")} for r in unmatched]}
     (out / "objects_check.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1))
     (out / "removed_objects.json").write_text(json.dumps(record + newly, ensure_ascii=False))
     return rep

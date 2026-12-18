@@ -9,6 +9,8 @@ the scene graph export and its augmentation, with a manifest of every file's siz
       augmented/      objects_vlm.json, areas_vlm.json
       identity.json   persistent object ids of this version against its base (identity.py)
       reviews.json    people's decisions carried to this version's objects (reviews.py)
+      objects_check.json, removed_objects.json, check_views/<symbol>.jpg   the objects check (objects.py): what
+                      was carried, removed again or left to a person, and a picture of each left
     and, after the package, gate.json: the checks before publishing (gate.py; names the manifest it judged)
 
 A package opens only when every file matches the manifest AND the alignment names the same database and export as the
@@ -60,7 +62,7 @@ def _put(src, dst, link):
 
 
 def build(root, version, db, align, export, aug, base=None, link=False, identity=None, reviews=None,
-          objects_check=None, removed_objects=None):
+          objects_check=None, removed_objects=None, check_views=None):
     """Make maps/<version> from the files of a version; the manifest last (a package without one is not finished).
     link: the database hard-linked, not copied (saves the disk; but a database written in place later, as RTAB-Map may
     do on close, then no longer matches the manifest and the package stops opening)."""
@@ -81,6 +83,9 @@ def build(root, version, db, align, export, aug, base=None, link=False, identity
                       ("removed_objects.json", removed_objects)):
         if src is not None:
             _put(Path(src), tmp / name, False)
+    if check_views is not None:  # pictures of the objects left to a person (maps/objects.py)
+        for f in sorted(Path(check_views).glob("*.jpg")):
+            _put(f, tmp / "check_views" / f.name, False)
     db_sha = sha256(tmp / "rtabmap.db")
     al = json.loads(Path(align).read_text())
     nodes = db_nodes(tmp / "rtabmap.db")

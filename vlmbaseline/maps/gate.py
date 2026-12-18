@@ -13,7 +13,8 @@
   duplicates     same-label objects closer than DUP_M (a merge that did not happen)
   identity       objects kept / new / merged / split / gone / held (identity.json): many changes = look first
   objects_kept   more than GONE_BLOCK of the base version's objects gone blocks
-  objects_pending  new objects not yet decided by a person (objects_check.json): they are left out
+  objects_pending  new objects not yet decided by a person (objects_check.json): they are left out; and decisions
+                 no object of this fusion took (unmatched)
   area_names     areas whose name changed against the base version (by shared places)
   localization   replaying earlier walks on the new map (6.9) and the question bench: not run here; give their
                  results with --extra, else they are 'not run' (a warning: the leader decides)
@@ -215,9 +216,12 @@ def check(pkg, base_pkg=None, alignment=None, extra=None):
         add("identity", False, "warn", reason="identity.json 없음")
     oc = pkg / "objects_check.json"  # objects new in this version left to a person (maps/objects.py)
     if oc.exists():
-        rows = [r for r in json.loads(oc.read_text())["objects"] if r["result"] == "pending"]
+        ocr = json.loads(oc.read_text())
+        rows = [r for r in ocr["objects"] if r["result"] == "pending"]
         left = [r["symbol"] for r in rows if "decision" not in r]
-        add("objects_pending", not left, "warn", pending=len(rows), undecided=len(left), symbols=left[:20])
+        lost = ocr.get("unmatched", [])  # a person's decisions no object of this fusion took
+        add("objects_pending", not left and not lost, "warn", pending=len(rows), undecided=len(left), symbols=left[:20],
+            unmatched=[r["symbol"] for r in lost][:20])
     names = area_names(idx, base)
     add("area_names", not names, "warn", changed=names)
     for k in ("localization", "query_bench"):

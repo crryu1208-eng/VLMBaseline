@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>지도 판 확인과 발행</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0b0f,#eef0f8);--mute:light-dark(#5a5f70,#9aa1b8);--pale:light-dark(#eef2ff,#141a30);--line:light-dark(#d5dbef,#252d4a);--cob:#1240e0;--cobt:light-dark(#1240e0,#7d9bff);--bad:light-dark(#d1173f,#ff5c7a);--warn:light-dark(#b45f00,#ffb054)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,"Noto Sans KR",sans-serif}
+header{background:var(--cob);color:#fff;padding:22px max(4vw,16px)}
+header h1{margin:0 0 4px;font-size:clamp(24px,3.4vw,36px);line-height:1.1}
+header p{margin:0;opacity:.85;max-width:72ch}
+main{padding:20px max(4vw,16px);max-width:1240px;margin:0 auto;display:grid;gap:28px}
+h2{font-size:21px;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 12px;font-size:15px}
+.who{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
+.who label{display:flex;gap:6px;align-items:center;font-size:14px}
+.who input,.who select{min-height:40px;border-radius:6px;border:0;padding:0 10px;font:inherit}
+button{font:inherit;min-height:40px;padding:0 14px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--cobt);outline-offset:1px}
+button.on{background:var(--cob);color:#fff;border-color:var(--cob)}
+button.rm.on{background:var(--bad);border-color:var(--bad)}
+button.pri{background:var(--cob);color:#fff;border-color:var(--cob);font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+.vers{display:grid;gap:6px}
+.ver{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:10px 12px;cursor:pointer;background:var(--bg);text-align:left}
+.ver.sel{border-color:var(--cob);box-shadow:inset 3px 0 0 var(--cob)}
+.ver b{font-size:16px}
+.ver small{color:var(--mute);font-size:13px}
+.tag{font-size:12px;padding:1px 7px;border-radius:10px;background:var(--pale);margin-left:6px;white-space:nowrap}
+.tag.cur{background:var(--cob);color:#fff}
+.tag.bad{background:var(--bad);color:#fff}
+.tag.warn{background:var(--warn);color:#fff}
+.banner{border-radius:8px;padding:12px 14px;background:var(--pale);font-size:15px}
+.banner.todo{border-left:4px solid var(--warn)}
+.banner code{font-size:13px;word-break:break-all}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:14px}
+.card{border:1px solid var(--line);border-radius:8px;overflow:hidden;display:flex;flex-direction:column}
+.card img,.card .noimg{width:100%;aspect-ratio:4/3;object-fit:cover;background:var(--pale);display:grid;place-items:center;color:var(--mute);font-size:13px}
+.card .b{padding:10px 12px;display:grid;gap:6px;font-size:14px}
+.card .b b{font-size:16px}
+.card .b small{color:var(--mute);font-size:13px}
+.acts{display:flex;flex-wrap:wrap;gap:6px}
+.acts input{flex:1 1 9em;min-height:40px;border:1px solid var(--line);border-radius:6px;padding:0 8px;font:inherit;background:var(--bg);color:var(--ink)}
+.st{font-size:13px;color:var(--mute)}
+.st.todo{color:var(--warn);font-weight:600}
+.checks{display:grid}
+.chk{display:grid;grid-template-columns:2.2em minmax(0,1fr) auto;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:15px;align-items:center}
+.chk .m{text-align:center;border-radius:4px;font-weight:600;border:1px solid var(--line)}
+.chk.no.block .m{background:var(--bad);color:#fff;border-color:var(--bad)}
+.chk.no.warn .m{background:var(--warn);color:#fff;border-color:var(--warn)}
+.chk small{color:var(--mute);font-size:13px}
+.pub{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px}
+.pub input{flex:1 1 20em;min-height:40px;border:1px solid var(--line);border-radius:6px;padding:0 10px;font:inherit;background:var(--bg);color:var(--ink)}
+#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:6px;font-size:14px;display:none;max-width:90vw}
+.empty{color:var(--mute);font-size:15px}
+</style>
+</head>
+<body>
+<header>
+  <h1>지도 판 확인과 발행</h1>
+  <p>임무 뒤 흐름이 만든 후보 판에서 새로 본 물체를 사진으로 보고 넣을지 지울지 정합니다. 결정은 흐름을 다시 돌릴 때 판에 들어가고, 관문을 본 뒤 여기서 발행합니다.</p>
+  <div class="who">
+    <label>장면 <select id="scene"></select></label>
+    <label>지휘자 <input id="user" size="10" placeholder="이름 또는 참가증"></label>
+  </div>
+</header>
+<main>
+  <section>
+    <h2>판</h2>
+    <p class="sub">최근 것이 위. 후보를 고르면 아래에 물체 확인과 관문이 나옵니다.</p>
+    <div class="vers" id="vers"></div>
+  </section>
+  <section id="checkSec" hidden>
+    <h2>새 물체 확인 <span id="ver" class="tag"></span></h2>
+    <p class="sub" id="checkSub"></p>
+    <div id="banner"></div>
+    <div class="cards" id="cards" style="margin-top:14px"></div>
+  </section>
+  <section id="gateSec" hidden>
+    <h2>검증 관문과 발행</h2>
+    <p class="sub">막음(■) 검사를 못 넘은 판은 사유를 적어야 발행됩니다. 경고(▲)는 지휘자가 보고 판단합니다.</p>
+    <div class="checks" id="gate"></div>
+    <div class="pub">
+      <input id="reason" placeholder="막음 검사를 넘기고 발행하는 사유(필요할 때만)">
+      <button class="pri" id="publish">이 판 발행</button>
+    </div>
+  </section>
+</main>
+<div id="msg" role="status"></div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
+const qs = new URLSearchParams(location.search);
+const NAME = {exits: "출구까지 길", islands: "떨어진 장소 조각(섬)", objects_kept: "기준 판 물체 유지", objects_pending: "사람 확인을 기다리는 물체",
+  alignment: "세션 정합", localization: "위치 찾기 회귀", query_bench: "질의 벤치", identity: "영구 번호 변화", duplicates: "겹친 물체",
+  area_names: "구역 이름 변화", package: "꾸러미 검증", areas: "구역"};
+let S = {scene: null, ver: null, versions: []};
+$("user").value = qs.get("user") || qs.get("token") || localStorage.getItem("check-user") || "";
+$("user").onchange = () => localStorage.setItem("check-user", $("user").value.trim());
+function who() { const u = $("user").value.trim(); return {user: u, token: u}; }
+function say(t) { const m = $("msg"); m.textContent = t; m.style.display = "block"; clearTimeout(say.h); say.h = setTimeout(() => m.style.display = "none", 4000); }
+async function get(u) { const r = await fetch(u); return r.json(); }
+async function post(u, body) {
+  const r = await fetch(u, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({...who(), scene: S.scene, ...body})});
+  return r.json();
+}
+async function init() {
+  const sc = await get("/api/scenes");
+  $("scene").innerHTML = sc.scenes.map(s => `<option>${esc(s)}</option>`).join("");
+  if (qs.get("scene")) $("scene").value = qs.get("scene");
+  $("scene").onchange = () => { S.ver = null; load(); };
+  await load();
+}
+async function load() {
+  S.scene = $("scene").value;
+  const v = await get(`/api/maps/versions?scene=${encodeURIComponent(S.scene)}`);
+  S.versions = v.versions || [];
+  if (!S.ver) S.ver = qs.get("version") || (S.versions.find(x => x.check && !x.published) || S.versions[0] || {}).map_version;
+  $("vers").innerHTML = S.versions.length ? S.versions.map(x => {
+    const g = x.gate, bad = g && g.checks.filter(c => !c.ok && c.level === "block").length, warn = g && g.checks.filter(c => !c.ok && c.level === "warn").length;
+    const tags = (x.current ? '<span class="tag cur">지금 쓰는 판</span>' : x.published ? '<span class="tag">발행했던 판</span>' : '<span class="tag">후보</span>')
+      + (!g ? '<span class="tag bad">관문 없음</span>' : bad ? `<span class="tag bad">막음 ${bad}</span>` : warn ? `<span class="tag warn">경고 ${warn}</span>` : '<span class="tag">관문 통과</span>');
+    const c = x.check ? `새 물체 ${x.check.pending}개 중 판에 반영된 결정 ${x.check.decided}개 · 저장된 결정 ${x.saved_checks}개` : "물체 확인 기록 없음";
+    return `<button class="ver ${x.map_version === S.ver ? "sel" : ""}" data-v="${esc(x.map_version)}"><span><b>${esc(x.map_version)}</b>${tags}<br><small>기준 판 ${esc(x.base || "없음")} · ${c}</small></span></button>`;
+  }).join("") : '<p class="empty">이 서버에 판 꾸러미가 없습니다(--maps).</p>';
+  $("vers").querySelectorAll(".ver").forEach(b => b.onclick = () => { S.ver = b.dataset.v; load(); });
+  await showCheck();
+  showGate();
+}
+function label(d) {
+  if (!d) return "결정 안 함";
+  if (d === "remove" || d.decision === "remove") return "지움";
+  return d.label ? `넣음(라벨 “${esc(d.label)}”)` : "넣음";
+}
+function same(built, saved) {
+  if (!saved) return !built;
+  if (!built) return false;
+  if (saved.decision === "remove") return built === "remove";
+  return saved.label ? (built.label === saved.label) : built === "keep";
+}
+async function showCheck() {
+  const x = S.versions.find(v => v.map_version === S.ver);
+  if (!x || !x.check) { $("checkSec").hidden = true; return; }
+  const r = await get(`/api/maps/checks?scene=${encodeURIComponent(S.scene)}&map_version=${encodeURIComponent(S.ver)}`);
+  $("checkSec").hidden = false;
+  $("ver").textContent = S.ver;
+  if (r.status !== "ok") { $("cards").innerHTML = `<p class="empty">${esc(r.reason)}</p>`; return; }
+  const c = r.counts;
+  $("checkSub").textContent = `새 세션이 본 물체 ${c.seen + c.removed + c.pending}개 중 ${c.seen}개는 기준 판 물체와 같고, ${c.removed}개는 기준 판 확인에서 지운 것과 같아 다시 지웠습니다. 남은 ${c.pending}개를 정해 주세요.`;
+  const todo = r.objects.filter(o => !same(o.decision, o.saved)).length;
+  const lost = r.unmatched.length;
+  $("banner").innerHTML = (r.published ? '<div class="banner">이미 발행한 판이라 결정을 바꿀 수 없습니다. 결정은 다음 판에서 합니다.</div>' : "")
+    + (todo ? `<div class="banner todo">저장한 결정 중 ${todo}개가 아직 이 판에 들어가지 않았습니다. 임무 뒤 흐름을 다시 돌리면 들어갑니다: <code>python -m vlmbaseline.maps.pipeline run &lt;cfg&gt;</code></div>` : "")
+    + (lost ? `<div class="banner todo">이전 결정 ${lost}개는 이번 융합에서 같은 물체를 찾지 못했습니다: ${r.unmatched.map(u => esc(u.symbol)).join(", ")}</div>` : "");
+  $("cards").innerHTML = r.objects.map(o => {
+    const img = o.view ? `<img loading="lazy" alt="${esc(o.label)} 사진" src="/api/maps/${encodeURIComponent(S.ver)}/check_view?sym=${o.symbol}">` : '<div class="noimg">잘 보이는 사진이 없습니다</div>';
+    const s = o.saved, ok = same(o.decision, s);
+    const hint = o.hint ? ` · ${esc(o.hint.dist_m)} m 옆에 기준 판 ${esc(o.hint.label)}` : "";
+    const cur = s ? (s.decision === "keep" && s.label ? "lab" : s.decision) : null;
+    return `<div class="card" data-s="${o.symbol}">${img}<div class="b">
+      <b>${esc(o.label)} <small>${o.symbol}</small></b>
+      <small>${(o.top3 || []).length ? `후보 ${esc(o.top3.map(t => Array.isArray(t) ? t[0] : t).join(", "))} · ` : ""}${o.source === "hydra" ? "Hydra 물체 · " : ""}크기 ${(o.size || []).map(v => (+v).toFixed(1)).join("×")} m${o.n_obs ? ` · ${o.n_obs}번 봄` : ""}${hint}</small>
+      <span class="st ${ok ? "" : "todo"}">판에는 ${label(o.decision)}${ok ? "" : ` → 저장된 결정 ${label(s)} (다음 실행에 들어감)`}${s && s.by ? ` · ${esc(s.by)}` : ""}${o.decided_as ? ` · 이전 번호 ${esc(o.decided_as)}` : ""}</span>
+      <div class="acts">
+        <button class="${cur === "keep" ? "on" : ""}" data-d="keep" ${r.published ? "disabled" : ""}>넣기</button>
+        <button class="rm ${cur === "remove" ? "on" : ""}" data-d="remove" ${r.published ? "disabled" : ""}>지우기</button>
+        ${s ? `<button data-d="undo" ${r.published ? "disabled" : ""}>되돌리기</button>` : ""}
+      </div>
+      <div class="acts"><input placeholder="라벨 고쳐 넣기" aria-label="${o.symbol} 새 라벨" value="${esc(cur === "lab" ? s.label : "")}" ${r.published ? "disabled" : ""}><button class="${cur === "lab" ? "on" : ""}" data-d="label" ${r.published ? "disabled" : ""}>라벨로 넣기</button></div>
+    </div></div>`;
+  }).join("");
+  $("cards").querySelectorAll("button[data-d]").forEach(b => b.onclick = async () => {
+    const card = b.closest(".card"), d = b.dataset.d;
+    const lab = card.querySelector("input").value.trim();
+    if (d === "label" && !lab) { say("새 라벨을 적어 주세요"); return; }
+    const res = await post("/api/maps/checks", {map_version: S.ver, symbol: card.dataset.s, decision: d === "label" ? "keep" : d, label: d === "label" ? lab : null});
+    if (res.status !== "ok") { say(res.reason || res.status); return; }
+    say(`${card.dataset.s}: ${d === "undo" ? "결정을 지웠습니다" : "저장했습니다"}`);
+    load();
+  });
+}
+async function showGate() {
+  const x = S.versions.find(v => v.map_version === S.ver);
+  if (!x) { $("gateSec").hidden = true; return; }
+  $("gateSec").hidden = false;
+  const g = x.gate;
+  $("gate").innerHTML = g ? g.checks.map(c => `<div class="chk ${c.ok ? "ok" : "no"} ${c.level}"><span class="m">${c.ok ? "✓" : c.level === "block" ? "■" : "▲"}</span><span>${esc(NAME[c.check] || c.check)} <small>${esc(c.check)}</small></span><small>${c.level === "block" ? "막음" : "경고"}</small></div>`).join("")
+    : '<p class="empty">이 판에는 관문 결과(gate.json)가 없어 발행할 수 없습니다.</p>';
+  $("publish").disabled = !g || x.current;
+  $("publish").textContent = x.current ? "지금 쓰는 판입니다" : x.published ? "이 판으로 되돌리기" : "이 판 발행";
+  $("publish").onclick = async () => {
+    const body = x.published ? {to: S.ver} : {map_version: S.ver};
+    const reason = $("reason").value.trim();
+    if (reason) body.force_reason = reason;
+    body.req_id = `check-${S.ver}-${Date.now()}`;
+    const res = await post(x.published ? "/api/maps/rollback" : "/api/maps/publish", body);
+    if (res.status !== "ok") { say(`발행 안 됨: ${res.reason || res.status}${res.gate ? " (" + res.gate.join(", ") + ")" : ""}`); return; }
+    say(`${S.ver}를 발행했습니다. 기기들은 다음 동기화 때 내려받아 바꿉니다.`);
+    load();
+  };
+}
+init();
+</script>
+</body>
+</html>

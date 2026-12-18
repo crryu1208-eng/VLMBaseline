@@ -30,7 +30,9 @@ Publishing stays the leader's: POST /api/maps/publish.
 
 Every step records its state in <work>/pipeline.json with a fingerprint of its inputs (the files' paths, sizes and
 times, the configuration it uses); `run` skips a step done with the same fingerprint, so after a failure (or a fixed
-input) it starts again where it has to. A step whose inputs changed runs again, and so do the steps after it.
+input) it starts again where it has to. A step whose inputs changed runs again, and so do the steps after it;
+except the localization regression, which depends only on the localization map, its alignment and the walk: a new
+objects decision does not replay the walks.
 
 Container steps run in the hydra-dev container (`docker exec`); the work folder and the sessions must be under the
 data folder it mounts (/home/etri/hydra_data -> /root/data), paths are translated.
@@ -44,7 +46,8 @@ cfg.json: {"candidate": "lab_03-v2", "scene": "lab_03", "work": ".../hydra_data/
            "map": "rebuilt/levelled"}, "sessions": [".../uploads/B/lab_02"], "walks": [".../realtime/lab_03/bag"],
            "ov": false, "describe": false, "reviews": null, "align": ".../lab_03_align_db.json" (optional),
            "choose": {"lab_02": 0}  (optional: a person's pick of a held alignment's candidate, by its index),
-           "object_checks": ".../checks.json"  (optional: {symbol: "keep" | "remove" | {"label": word}}),
+           "object_checks": ".../checks.json"  (optional: a person's decisions on the pending objects; default
+                                         <maps>/checks/<candidate>.json, what the server's check page saved),
            "base_record": "data/lab_03"  (optional: the export with the base version's check files, when its
                                           package has no removed_objects.json)}
 """
@@ -106,8 +109,8 @@ def fingerprint(paths, extra=None):
 
 
 class Step:
-    def __init__(self, name, where, run, inputs=(), outputs=(), conf=None, why=""):
-        self.name, self.where, self.run, self.why = name, where, run, why
+    def __init__(self, name, where, run, inputs=(), outputs=(), conf=None, why="", alone=False):
+        self.name, self.where, self.run, self.why, self.alone = name, where, run, why, alone
         self.inputs, self.outputs, self.conf = list(inputs), list(outputs), conf
 
     def command(self):
@@ -220,7 +223,7 @@ class Pipeline:
                             [merged / "hydra/backend/dsg_with_mesh.json"], [fo / "ov_summary.json"]))
             if carry:
                 out.append(Step("objects", "host", self.objects, [ex / "hydra/backend/dsg.json", fo / "dsg.json"]
-                                + ([c["object_checks"]] if c.get("object_checks") else [])
+                                + ([self.checks()] if self.checks() else [])
                                 + ([c["base_record"]] if c.get("base_record") else []),
                                 [w / "objects/objects_check.json"]))
                 ex = w / "objects"
@@ -243,7 +246,8 @@ class Pipeline:
             out.append(Step(f"regress:{i}", "container",
                             f"rm -rf {self.box(r)} && bash {TOOLS}/localize_bag.sh {self.box(pkg / 'rtabmap.db')} {self.box(walk)} "
                             f"{self.box(pkg / 'align.json')} {self.box(r)} {c.get('rate', 1.0)}",
-                            [pkg / "manifest.json"], [r / "poses.jsonl"]))
+                            [loc / "map.db", w / "align.json", walk], [r / "poses.jsonl"], alone=True))
+            # (the map the package's rtabmap.db is made from: the package copy is new with every package)
         out.append(Step("gate", "host", self.gate, [pkg / "manifest.json"] + [w / f"regress/{i}/poses.jsonl"
                         for i in range(len(c.get("walks", [])))], [pkg / "gate.json"]))
         return out
@@ -325,8 +329,27 @@ class Pipeline:
             rec = self.work / "base_removed.json"
             rec.write_text(json.dumps(OB.removed_record(self.cfg["base_record"]), ensure_ascii=False))
         r = OB.build(self.work / "export", base / "export", self.work / "ov_new/dsg.json", self.work / "objects",
-                     self.work / "ov_new/ov_objects.json", self.cfg.get("object_checks"), rec)
+                     self.work / "ov_new/ov_objects.json", self.checks(), rec)
+        # a picture of each pending object for the person's check (the server's check page; package check_views/)
+        from vlmbaseline.maps.report import views
+        pend = [o for o in r["objects"] if o["result"] == "pending"]
+        cam = json.loads((self.work / "export/camera_calib.json").read_text())["sensors"]["camera"]
+        frames = self.work / "merged/merged_poses/frames.jsonl"
+        ims = views(frames, cam, pend, raw=True) if pend and frames.exists() else []
+        vd = self.work / "objects/check_views"
+        vd.mkdir(parents=True, exist_ok=True)
+        for o, im in zip(pend, ims):
+            if im:
+                (vd / f"{o['symbol']}.jpg").write_bytes(im)
         (self.work / "objects_summary.json").write_text(json.dumps(r["counts"], ensure_ascii=False))
+
+    def checks(self):
+        """A person's decisions on pending objects: cfg object_checks, else what the server's check page saved for
+        this candidate (<maps>/checks/<candidate>.json)."""
+        if self.cfg.get("object_checks"):
+            return self.cfg["object_checks"]
+        f = self.maps / "checks" / f"{self.cfg['candidate']}.json"
+        return f if f.exists() else None
 
     def given_locmap(self):
         loc = self.work / "locmap"
@@ -411,13 +434,17 @@ class Pipeline:
         from vlmbaseline.maps.package import build
         import shutil
         pkg = self.maps / self.cfg["candidate"]
+        if (self.maps / "published" / self.cfg["candidate"]).exists():  # (the server marks it, demo/server.py)
+            raise RuntimeError(f"{self.cfg['candidate']}는 이미 발행한 판입니다: 같은 이름으로 다시 만들지 않습니다. "
+                               "cfg candidate를 새 판 이름으로 바꾸세요")
         if pkg.exists():  # made by an earlier run of this step with other inputs: made again
             shutil.rmtree(pkg)
         build(self.maps, self.cfg["candidate"], self.work / "locmap/map.db", self.work / "align.json",
               self.export(), self.work / "augmented", base=self.cfg.get("base"), link=True,
               identity=self.work / "identity.json", reviews=self.work / "reviews.json",
               objects_check=oc if (oc := self.export() / "objects_check.json").exists() else None,
-              removed_objects=rm if (rm := self.export() / "removed_objects.json").exists() else None)
+              removed_objects=rm if (rm := self.export() / "removed_objects.json").exists() else None,
+              check_views=cv if (cv := self.export() / "check_views").is_dir() else None)
 
     def gate(self):
         from vlmbaseline.maps import gate as G
@@ -489,10 +516,10 @@ class Pipeline:
             i += 1
             fp = fingerprint(step.inputs, [step.command(), step.conf])
             rec = st["steps"].get(step.name, {})
-            if (not rerun and rec.get("state") == "done" and rec.get("fp") == fp
+            if ((not rerun or step.alone) and rec.get("state") == "done" and rec.get("fp") == fp
                     and all(Path(o).exists() for o in step.outputs)):
                 continue
-            rerun = True  # everything after a step that runs runs too
+            rerun = True  # everything after a step that runs runs too (but a step 'alone': only on its own inputs)
             if step.where == "container" and not tools_ok:
                 self.tools()
                 tools_ok = True

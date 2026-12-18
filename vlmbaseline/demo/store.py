@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS rally (scene TEXT PRIMARY KEY, area_id INTEGER, name 
     revision INTEGER, by TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS uploads (upload_id TEXT PRIMARY KEY, user TEXT, session_id TEXT, manifest_revision INTEGER,
     manifest TEXT, state TEXT, validation TEXT, t REAL, UNIQUE (user, session_id));
+CREATE TABLE IF NOT EXISTS object_checks (check_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, map_version TEXT,
+    symbol TEXT, decision TEXT, label TEXT, by TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS review_decisions (decision_id INTEGER PRIMARY KEY AUTOINCREMENT, scene TEXT, subject_id TEXT,
     symbol TEXT, map_version TEXT, scope TEXT, value TEXT, evidence_ids TEXT, evidence_xy TEXT, reviewer TEXT, t REAL);
 CREATE TABLE IF NOT EXISTS identity_changes (scene TEXT, candidate_version TEXT, op TEXT, inputs TEXT, outputs TEXT,

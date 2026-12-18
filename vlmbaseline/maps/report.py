@@ -64,8 +64,8 @@ def _R(q):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-def views(frames_jsonl, cam, objs, width=300):
-    """For each object (center, size), a JPEG (data URI) of the recorded frame that shows it best: box in front,
+def views(frames_jsonl, cam, objs, width=300, raw=False):
+    """For each object (center, size), a JPEG (data URI; raw: its bytes) of the recorded frame that shows it best: box in front,
     1-3.5 m away, its centre well inside the image and not hidden (the depth there within 0.4 m); box drawn."""
     from PIL import Image, ImageDraw
     fr = []
@@ -119,7 +119,7 @@ def views(frames_jsonl, cam, objs, width=300):
         crop.thumbnail((width, width))
         buf = io.BytesIO()
         crop.save(buf, "JPEG", quality=78)
-        out.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode())
+        out.append(buf.getvalue() if raw else "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode())
     return out
 
 

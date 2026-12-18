@@ -48,7 +48,7 @@ ME = "나"  # the user when a page or pipeline does not say
 API_VERSION = 1
 TEAM_POST = ("/api/join", "/api/link", "/api/leave", "/api/heartbeat", "/api/pose", "/api/report", "/api/assign",
              "/api/assignments/renew", "/api/assignments/reassign", "/api/command", "/api/sync", "/api/reviews", "/api/maps/publish",
-             "/api/maps/rollback", "/api/devices/active_map")
+             "/api/maps/rollback", "/api/devices/active_map", "/api/maps/checks")
 TEAM_ALL = re.compile(r"(다들|모두|팀원|동료|다른\s*사람|다른\s*사용자|우리\s*팀).*(어디|위치)")
 WHERE = re.compile(r"어디|위치")
 GO_TO = re.compile(r"(한테|에게|쪽|있는\s*(곳|데))\s*(으로|로)?\s*(가자|가\s*줘|데려|안내|갈래|가야|가고)")
@@ -167,6 +167,9 @@ class Demo:
         self.shared = {n: Shared(n, export_version(n), self.team.store) for n in self.idx}  # what the users share
         self.tokens = {}  # user -> token (the executor here reports for the user; stage 3 moves it to the device)
         self.team.translate = self._translate
+        if maps:
+            for r in self.team.store.all("SELECT DISTINCT map_version FROM publication"):
+                self._mark_published(r["map_version"])
         for name in list(self.idx):  # the version published last (a restart opens it again)
             cur = self.team.current_map(name) if maps else None
             if cur is not None and cur["map_version"] != self.shared[name].version:
@@ -582,6 +585,109 @@ class Demo:
         return [dict(r, value=json.loads(r["value"]), evidence_ids=json.loads(r["evidence_ids"]),
                      evidence_xy=json.loads(r["evidence_xy"])) for r in rows]
 
+    # ------------------------------------------------------------ a candidate's objects check (stage 9, maps/objects.py)
+    def _pkg(self, ver):
+        ver = str(ver or "")
+        return Path(self.maps) / ver if self.maps and re.fullmatch(r"[\w.\-]+", ver) and \
+            (Path(self.maps) / ver / "manifest.json").is_file() else None
+
+    def _mark_published(self, ver):
+        """<maps>/published/<version>: a version once published is never built again under its name (the
+        after-mission flow refuses to, maps/pipeline.py): devices may hold it as it was."""
+        f = Path(self.maps) / "published" / str(ver)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.touch()
+
+    def _saved_checks(self, ver):
+        """What the leader decided on a candidate's pending objects, kept for the next run of the after-mission flow
+        (maps/pipeline.py reads <maps>/checks/<version>.json): one record per object, the latest."""
+        f = Path(self.maps) / "checks" / f"{ver}.json"
+        return json.loads(f.read_text())["decisions"] if f.exists() else []
+
+    def map_versions_list(self, scene):
+        """GET /api/maps/versions?scene=: the packages, newest first, with their gate and objects check, and which
+        one is published."""
+        if not self.maps:
+            return {"versions": [], "current": None}
+        team = self._teamsvc()
+        cur = team.current_map(scene)
+        pub = {r["map_version"] for r in team.store.all("SELECT DISTINCT map_version FROM publication WHERE scene=?",
+                                                         (scene,))}
+        out = []
+        for d in sorted(Path(self.maps).iterdir(), key=lambda d: -d.stat().st_mtime):
+            if not (d / "manifest.json").is_file():
+                continue
+            man = json.loads((d / "manifest.json").read_text())
+            g = json.loads((d / "gate.json").read_text()) if (d / "gate.json").exists() else None
+            oc = json.loads((d / "objects_check.json").read_text()) if (d / "objects_check.json").exists() else None
+            out.append({"map_version": d.name, "base": man.get("base"), "created": man.get("created"),
+                        "published": d.name in pub, "current": bool(cur and cur["map_version"] == d.name),
+                        "gate": g and {"ok": g.get("ok"), "checks": [{k: c.get(k) for k in ("check", "level", "ok")}
+                                                                     for c in g.get("checks", [])]},
+                        "check": oc and oc["counts"], "saved_checks": len(self._saved_checks(d.name))})
+        return {"versions": out, "current": cur and cur["map_version"]}
+
+    def checks_get(self, scene, ver):
+        """GET /api/maps/checks?scene=&map_version=: the candidate's objects left to a person (with a picture), what
+        its build applied, and what was decided since (applied when the flow runs again)."""
+        d = self._pkg(ver)
+        if d is None or not (d / "objects_check.json").exists():
+            return {"status": "rejected", "reason": f"물체 확인 기록이 없는 판입니다: {ver}"}
+        oc = json.loads((d / "objects_check.json").read_text())
+        saved = {r["symbol"]: r for r in self._saved_checks(ver)}
+        rows = []
+        for r in oc["objects"]:
+            if r["result"] != "pending":
+                continue
+            sv = saved.get(r["symbol"]) or saved.get(r.get("decided_as"))
+            rows.append({k: r.get(k) for k in ("symbol", "label", "source", "xy", "size", "n_obs", "top3", "hint",
+                                               "decision", "decided_as", "decided_by")}
+                        | {"saved": sv and {k: sv.get(k) for k in ("decision", "label", "by", "t")},
+                           "view": (d / "check_views" / f"{r['symbol']}.jpg").exists()})
+        published = self._teamsvc().store.one("SELECT 1 FROM publication WHERE scene=? AND map_version=?", (scene, ver))
+        return {"status": "ok", "map_version": ver, "counts": oc["counts"], "objects": rows,
+                "unmatched": oc.get("unmatched", []), "published": bool(published)}
+
+    def check(self, scene, user, req):
+        """POST /api/maps/checks {map_version, symbol, decision: keep | remove | undo, label}: the leader's decision on
+        a pending object of a candidate not yet published. Kept as a record of what the object is (place, size, look),
+        so it still finds the object when the next run fuses and numbers them anew (maps/objects.py)."""
+        team = self._teamsvc()
+        u = team.store.one("SELECT role FROM users WHERE name=?", (user,))
+        if team.team_code is not None and (u is None or u["role"] != "leader"):
+            return {"status": "rejected", "reason": "물체 확인은 지휘자만 할 수 있습니다"}
+        ver, sym = str(req.get("map_version") or ""), str(req.get("symbol") or "").upper()
+        dec, label = req.get("decision"), (str(req.get("label") or "").strip()[:60] or None)
+        d = self._pkg(ver)
+        if d is None or not (d / "objects_check.json").exists():
+            return {"status": "rejected", "reason": f"물체 확인 기록이 없는 판입니다: {ver}"}
+        if team.store.one("SELECT 1 FROM publication WHERE scene=? AND map_version=?", (scene, ver)):
+            return {"status": "rejected", "reason": "이미 발행한 판입니다: 물체 결정은 다음 판에서 합니다"}
+        if dec not in ("keep", "remove", "undo"):
+            return {"status": "rejected", "reason": "decision은 keep, remove, undo 중 하나입니다"}
+        row = next((r for r in json.loads((d / "objects_check.json").read_text())["objects"]
+                    if r["result"] == "pending" and r["symbol"] == sym), None)
+        if row is None:
+            return {"status": "rejected", "reason": f"이 판에서 확인을 기다리는 물체가 아닙니다: {sym}"}
+        if not hasattr(self, "_check_lock"):
+            self._check_lock = threading.Lock()
+        with self._check_lock:
+            recs = [r for r in self._saved_checks(ver) if r["symbol"] not in (sym, row.get("decided_as"))]
+            if dec != "undo":
+                recs.append({"symbol": sym, "decision": dec, "label": label if dec == "keep" else None,
+                             "orig_label": row["label"], "center": row["center"], "size": row["size"],
+                             "emb": row.get("emb"), "by": user, "t": round(time.time(), 1)})
+            f = Path(self.maps) / "checks" / f"{ver}.json"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"map_version": ver, "decisions": recs}, ensure_ascii=False))
+            tmp.replace(f)
+            with team.store.tx() as db:
+                db.execute("INSERT INTO object_checks (scene, map_version, symbol, decision, label, by, t) "
+                           "VALUES (?,?,?,?,?,?,?)", (scene, ver, sym, dec, label, user, time.time()))
+                team.store.add_event(db, "object_check", user, scene, ver, symbol=sym, decision=dec, label=label)
+        return {"status": "ok", "symbol": sym, "decision": dec, "saved": len(recs)}
+
     def publish(self, name, user, req):
         """POST /api/maps/publish {map_version} or /api/maps/rollback {to}: the leader makes a verified package the
         scene's current version (a roll back is a new activation of an earlier one). Blocks are carried over by their
@@ -618,6 +724,8 @@ class Demo:
         if res["status"] == "ok" and forced:
             self.ev("map_forced", scene=name, user=user, map_version=ver, activation_id=res["activation_id"], **forced)
             res = dict(res, forced=forced)
+        if res["status"] == "ok":
+            self._mark_published(ver)
         if res["status"] == "ok" and self.shared[name].version != ver:
             res = dict(res, **self._switch(name, ver, user))
         return res
@@ -833,6 +941,8 @@ def make_handler(demo: Demo):
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/":
                 return self._send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if u.path == "/check":  # the leader's page: a candidate's new objects, its gate, publishing (stage 9)
+                return self._send(200, (HERE / "check.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/scenes":
                 return self._send(200, {"scenes": list(demo.idx), "model": bool(demo.agent),
                                         "tts": bool(demo.speaker and demo.speaker.ready),
@@ -877,6 +987,16 @@ def make_handler(demo: Demo):
                 except ValueError as e:
                     return self._send(400, {"status": "rejected", "reason": str(e)})
                 return self._send(200, {"api_version": API_VERSION, "uploads": rows})
+            if u.path == "/api/maps/versions" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, **demo.map_versions_list(qs["scene"])})
+            if u.path == "/api/maps/checks" and qs.get("scene") in demo.idx:
+                return self._send(200, {"api_version": API_VERSION, **demo.checks_get(qs["scene"],
+                                                                                      qs.get("map_version"))})
+            m = re.fullmatch(r"/api/maps/([\w.\-]+)/check_view", u.path)
+            if m and re.fullmatch(r"O\d+", qs.get("sym", "")) and demo._pkg(m[1]) is not None:
+                f = demo._pkg(m[1]) / "check_views" / f"{qs['sym']}.jpg"
+                if f.exists():
+                    return self._send(200, f.read_bytes(), "image/jpeg")
             m = re.fullmatch(r"/api/maps/([\w.\-]+)/(manifest|file)", u.path)
             if m and demo.maps and (Path(demo.maps) / m[1] / "manifest.json").is_file():
                 man = manifest(Path(demo.maps) / m[1])
@@ -959,6 +1079,10 @@ def make_handler(demo: Demo):
                 if req.get("scene") not in demo.idx:
                     return {"status": "rejected", "reason": "scene"}
                 return demo.review(req["scene"], demo.who(req), req)
+            if path == "/api/maps/checks":
+                if req.get("scene") not in demo.idx:
+                    return {"status": "rejected", "reason": "scene"}
+                return demo.check(req["scene"], demo.who(req), req)
             if path == "/api/devices/active_map":
                 team.set_active_map(tok, req.get("scene"), str(req.get("map_version")), req.get("device_gen"))
                 return {"status": "ok"}
